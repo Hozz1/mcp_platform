@@ -1,0 +1,82 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: mcp_postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-mcp_platform}
+      POSTGRES_USER: ${POSTGRES_USER:-mcp_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mcp_pass}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks:
+      - mcp_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mcp_user} -d ${POSTGRES_DB:-mcp_platform}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  sysinfo:
+    build:
+      context: ./examples/sysinfo
+      dockerfile: Dockerfile
+    container_name: sysinfo
+    environment:
+      PORT: ${SYSINFO_PORT:-8081}
+      MCP_PATH: ${SYSINFO_MCP_PATH:-/mcp}
+    ports:
+      - "${SYSINFO_PORT:-8081}:8081"
+    networks:
+      - mcp_net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:${SYSINFO_PORT:-8081}/health >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mcp-notes:
+    build:
+      context: ./examples/mcp-notes
+      dockerfile: Dockerfile
+    container_name: mcp_notes
+    environment:
+      PORT: ${MCP_NOTES_PORT:-8082}
+      MCP_PATH: ${MCP_NOTES_PATH:-/mcp}
+    ports:
+      - "${MCP_NOTES_PORT:-8082}:8082"
+    networks:
+      - mcp_net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:${MCP_NOTES_PORT:-8082}/health >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  platform:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: go_platform
+    environment:
+      PORT: ${PLATFORM_PORT:-8080}
+      DATABASE_URL: ${DATABASE_URL}
+      SYSINFO_URL: ${SYSINFO_URL:-http://sysinfo:8081/mcp}
+    ports:
+      - "${PLATFORM_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      sysinfo:
+        condition: service_healthy
+    networks:
+      - mcp_net
+
+networks:
+  mcp_net:
+    name: ${MCP_NETWORK:-mcp_net}
+    driver: bridge
+
+volumes:
+  pg_data:
