@@ -26,8 +26,6 @@ services:
     environment:
       PORT: ${SYSINFO_PORT:-8081}
       MCP_PATH: ${SYSINFO_MCP_PATH:-/mcp}
-    ports:
-      - "${SYSINFO_PORT:-8081}:8081"
     networks:
       - mcp_net
     healthcheck:
@@ -44,8 +42,6 @@ services:
     environment:
       PORT: ${MCP_NOTES_PORT:-8082}
       MCP_PATH: ${MCP_NOTES_PATH:-/mcp}
-    ports:
-      - "${MCP_NOTES_PORT:-8082}:8082"
     networks:
       - mcp_net
     healthcheck:

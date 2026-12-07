@@ -1,0 +1,47 @@
+# Binaries and build artifacts
+bin/
+dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/platform
+
+# Test binary, coverage and Go workspace
+*.test
+*.out
+coverage.*
+go.work
+go.work.sum
+
+# Environment & local secrets (keep .env.example)
+.env
+.env.local
+.env.*.local
+*.secret
+*.pem
+*.key
+
+# Docker & volume/data artifacts
+pg_data/
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs
+*.log
+logs/
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+*.swp
+*.swo
