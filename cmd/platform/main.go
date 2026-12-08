@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -18,7 +19,6 @@ import (
 )
 
 const (
-	httpAddr        = ":8080"
 	connTimeout     = 5 * time.Second
 	minIdleConns    = int32(2)
 	maxConns        = int32(20)
@@ -81,6 +81,13 @@ func main() {
 	mux.Handle("GET /servers", serversHandler.AuthMiddleware(http.HandlerFunc(serversHandler.List)))
 	mux.Handle("DELETE /servers/{name}", serversHandler.AuthMiddleware(http.HandlerFunc(serversHandler.Delete)))
 
+	httpAddr := os.Getenv("PORT")
+	if httpAddr == "" {
+		httpAddr = "8080"
+	}
+	if !strings.HasPrefix(httpAddr, ":") {
+		httpAddr = ":" + httpAddr
+	}
 	srv := &http.Server{
 		Addr:              httpAddr,
 		Handler:           mux,

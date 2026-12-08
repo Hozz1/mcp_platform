@@ -33,7 +33,7 @@ func (r *UserRepo) Create(ctx context.Context, username string) (*domain.User, e
 }
 
 func (r *UserRepo) GetByID(ctx context.Context, id int64) (*domain.User, error) {
-	query := `SELECT id, name, created_at FROM users WHERE id = $1`
+	query := `SELECT id, username, created_at FROM users WHERE id = $1`
 
 	var u domain.User
 	err := r.db.QueryRow(ctx, query, id).Scan(&u.ID, &u.Name, &u.CreatedAt)
@@ -44,7 +44,7 @@ func (r *UserRepo) GetByID(ctx context.Context, id int64) (*domain.User, error) 
 }
 
 func (r *UserRepo) GetByUsername(ctx context.Context, username string) (*domain.User, error) {
-	query := `SELECT id, name, created_at FROM users WHERE username = $1`
+	query := `SELECT id, username, created_at FROM users WHERE username = $1`
 
 	var u domain.User
 	err := r.db.QueryRow(ctx, query, username).Scan(&u.ID, &u.Name, &u.CreatedAt)

@@ -16,7 +16,7 @@ RUN apk add --no-cache ca-certificates tzdata
 WORKDIR /app
 
 COPY --from=builder /bin/platform /app/platform
-COPY --from=builder /app/migrations /app/migrations
+COPY --from=builder /app/internal/storage/migrations /app/migrations
 
 EXPOSE 8080
 

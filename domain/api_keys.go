@@ -30,6 +30,6 @@ func (k *APIKey) IsValid(now time.Time) bool {
 var (
 	ErrApiKeyNotFound = errors.New("api key not found")
 	ErrAPIKeyInactive = errors.New("api key inactive or expired")
-	ErrApiKeyConflict = errors.New("api key not found")
+	ErrApiKeyConflict = errors.New("api key already exists")
 	ErrInvalidInput   = errors.New("invalid input")
 )
