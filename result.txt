@@ -1,0 +1,1145 @@
+==> ./domain/api_keys.go <==
+package domain
+
+import (
+	"errors"
+	"time"
+)
+
+type APIKey struct {
+	ID              int64
+	UserID          int64
+	KeyHash         string
+	KeyPrefix       string
+	Label           string
+	RateLimitPerMin int
+	IsActive        bool
+	ExpiresAt       *time.Time
+	CreatedAt       time.Time
+}
+
+func (k *APIKey) IsValid(now time.Time) bool {
+	if k == nil || !k.IsActive {
+		return false
+	}
+	if k.ExpiresAt != nil && !now.Before(*k.ExpiresAt) {
+		return false
+	}
+	return true
+}
+
+var (
+	ErrApiKeyNotFound = errors.New("api key not found")
+	ErrAPIKeyInactive = errors.New("api key inactive or expired")
+)
+
+==> ./domain/users.go <==
+package domain
+
+import (
+	"errors"
+	"time"
+)
+
+type User struct {
+	ID        int64
+	Name      string
+	CreatedAt time.Time
+}
+
+var (
+	ErrUserNotFound = errors.New("user not found")
+	ErrUnauthorized = errors.New("unauthorized")
+)
+
+==> ./domain/call_logs.go <==
+package domain
+
+import "time"
+
+type CallLog struct {
+	ID           int64
+	UserID       *int64
+	APIKeyID     *int64
+	ServerID     *int64
+	ServerName   string
+	ToolName     string
+	Method       string
+	Status       string
+	ErrorMessage string
+	DurationMs   int64
+	CreatedAt    time.Time
+}
+
+==> ./domain/mcp_server.go <==
+package domain
+
+import (
+	"errors"
+	"time"
+)
+
+type ServerStatus string
+
+const (
+	ServerStatusPending ServerStatus = "pending"
+	ServerStatusRunning ServerStatus = "running"
+	ServerStatusStopped ServerStatus = "stopped"
+	ServerStatusError   ServerStatus = "error"
+)
+
+type MCPServer struct {
+	ID              int64
+	UserID          int64
+	Name            string
+	Image           string
+	Endpoint        string
+	ContainerID     string
+	EnvJSON         map[string]string
+	Status          ServerStatus
+	RateLimitPerMin int
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+var (
+	ErrServerNotFound     = errors.New("mcp server not found")
+	ErrServerAlreadyExist = errors.New("mcp server already exists")
+	ErrInvalidInput       = errors.New("invalid input")
+)
+
+==> ./internal/storage/migrations/main.go <==
+package main
+
+import (
+	"embed"
+	"errors"
+	"log"
+
+	"github.com/golang-migrate/migrate/v4"
+	_ "github.com/golang-migrate/migrate/v4/database/pgx/v5"
+	"github.com/golang-migrate/migrate/v4/source/iofs"
+)
+
+//go:embed *.sql
+var migrationsFS embed.FS
+
+func main() {
+	dsn := "pgx5://user:pass@localhost:5432/mcp_gateway?sslmode=disable"
+
+	sourceDriver, err := iofs.New(migrationsFS, "migrations")
+	if err != nil {
+		log.Fatalf("failed to create migrations source: %v", err)
+	}
+
+	m, err := migrate.NewWithSourceInstance("iofs", sourceDriver, dsn)
+	if err != nil {
+		log.Fatalf("failed to init migrator: %v", err)
+	}
+
+	if err := m.Up(); err != nil && !errors.Is(err, migrate.ErrNoChange) {
+		m.Close()
+		log.Fatalf("failed to run migrations: %v", err)
+	}
+	m.Close()
+	log.Println("database migrations applied successfully")
+
+}
+
+==> ./internal/storage/postgres.go <==
+package postgres
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type Config struct {
+	ConnTimeout     time.Duration
+	DBPath          string
+	MinIdleConns    int32
+	MaxConns        int32
+	MaxConnLifetime time.Duration
+	MaxConnIdleTime time.Duration
+}
+
+func NewClient(cfg *Config) (*pgxpool.Pool, error) {
+	const op = "postgres.NewClient"
+
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.ConnTimeout)
+	defer cancel()
+
+	config, err := pgxpool.ParseConfig(cfg.DBPath)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+
+	config.MaxConns = cfg.MaxConns
+	config.MinConns = cfg.MinIdleConns
+	config.MaxConnLifetime = cfg.MaxConnLifetime
+	config.MaxConnIdleTime = cfg.MaxConnIdleTime
+	config.ConnConfig.ConnectTimeout = cfg.ConnTimeout
+
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+
+	return pool, nil
+}
+
+==> ./internal/repositories/api_keys.go <==
+package repositories
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sprint1/domain"
+
+	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type APIKeysRepository struct {
+	pool *pgxpool.Pool
+}
+
+func NewAPIKeysRepository(pool *pgxpool.Pool) *APIKeysRepository {
+	return &APIKeysRepository{pool: pool}
+}
+
+func (r *APIKeysRepository) Create(ctx context.Context, key *domain.APIKey) (*domain.APIKey, error) {
+	const query = `
+		INSERT INTO api_keys (
+			user_id, key_hash, key_prefix, label, rate_limit_per_min, is_active, expires_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7)
+		RETURNING id, created_at`
+
+	created := *key
+	err := r.pool.QueryRow(
+		ctx,
+		query,
+		key.UserID,
+		key.KeyHash,
+		key.KeyPrefix,
+		key.Label,
+		key.RateLimitPerMin,
+		key.IsActive,
+		key.ExpiresAt,
+	).Scan(&created.ID, &created.CreatedAt)
+	if err != nil {
+		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == pgerrcode.UniqueViolation {
+			return nil, fmt.Errorf("failed to create api key: %w", domain.ErrServerAlreadyExist)
+		}
+		return nil, fmt.Errorf("failed to create api key: %w", err)
+	}
+
+	return &created, nil
+}
+
+func (r *APIKeysRepository) FindByKeyHash(ctx context.Context, keyHash string) (*domain.APIKey, error) {
+	const query = `
+		SELECT
+			id, user_id, key_hash, key_prefix, label,
+			rate_limit_per_min, is_active, expires_at, created_at
+		FROM api_keys
+		WHERE key_hash = $1`
+
+	var k domain.APIKey
+	err := r.pool.QueryRow(ctx, query, keyHash).Scan(
+		&k.ID,
+		&k.UserID,
+		&k.KeyHash,
+		&k.KeyPrefix,
+		&k.Label,
+		&k.RateLimitPerMin,
+		&k.IsActive,
+		&k.ExpiresAt,
+		&k.CreatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("failed to find api key: %w", domain.ErrApiKeyNotFound)
+		}
+		return nil, fmt.Errorf("failed to find api key: %w", err)
+	}
+
+	return &k, nil
+}
+
+==> ./internal/repositories/users.go <==
+package repositories
+
+import (
+	"context"
+	"errors"
+
+	"sprint1/domain"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type UserRepo struct {
+	db *pgxpool.Pool
+}
+
+func NewUserRepo(db *pgxpool.Pool) *UserRepo {
+	return &UserRepo{db: db}
+}
+
+func (r *UserRepo) Create(ctx context.Context, name string) (*domain.User, error) {
+	query := `
+		INSERT INTO users (name)
+		VALUES ($1)
+		RETURNING id, name, created_at`
+
+	var u domain.User
+	err := r.db.QueryRow(ctx, query, name).Scan(&u.ID, &u.Name, &u.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (r *UserRepo) GetByID(ctx context.Context, id int64) (*domain.User, error) {
+	query := `SELECT id, name, created_at FROM users WHERE id = $1`
+
+	var u domain.User
+	err := r.db.QueryRow(ctx, query, id).Scan(&u.ID, &u.Name, &u.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrUserNotFound
+	}
+	return &u, err
+}
+
+func (r *UserRepo) GetByUsername(ctx context.Context, username string) (*domain.User, error) {
+	query := `SELECT id, name, created_at FROM users WHERE username = $1`
+
+	var u domain.User
+	err := r.db.QueryRow(ctx, query, username).Scan(&u.ID, &u.Name, &u.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrUserNotFound
+	}
+	return &u, err
+}
+
+==> ./internal/repositories/call_logs.go <==
+package repositories
+
+import (
+	"context"
+
+	"sprint1/domain"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type CallLogRepo struct {
+	db *pgxpool.Pool
+}
+
+func NewCallLogRepo(db *pgxpool.Pool) *CallLogRepo {
+	return &CallLogRepo{db: db}
+}
+
+func (r *CallLogRepo) Create(ctx context.Context, l *domain.CallLog) error {
+	query := `
+		INSERT INTO call_logs (user_id, api_key_id, server_id, server_name, tool_name, method, status, error_message, duration_ms)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING id, created_at`
+
+	return r.db.QueryRow(ctx, query,
+		l.UserID, l.APIKeyID, l.ServerID, l.ServerName,
+		l.ToolName, l.Method, l.Status, l.ErrorMessage, l.DurationMs,
+	).Scan(&l.ID, &l.CreatedAt)
+}
+
+func (r *CallLogRepo) ListRecent(ctx context.Context, userID int64, limit int) ([]domain.CallLog, error) {
+	query := `
+		SELECT id, user_id, api_key_id, server_id, server_name, tool_name, method, status, error_message, duration_ms, created_at
+		FROM call_logs
+		WHERE user_id = $1
+		ORDER BY created_at DESC
+		LIMIT $2`
+
+	rows, err := r.db.Query(ctx, query, userID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByName[domain.CallLog])
+}
+
+==> ./internal/repositories/mcp_server.go <==
+package repositories
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sprint1/domain"
+
+	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type MCPServersRepository struct {
+	pool *pgxpool.Pool
+}
+
+func NewMCPServersRepository(pool *pgxpool.Pool) *MCPServersRepository {
+	return &MCPServersRepository{pool: pool}
+}
+
+func (r *MCPServersRepository) Create(ctx context.Context, srv *domain.MCPServer) (*domain.MCPServer, error) {
+	envBytes, err := json.Marshal(srv.EnvJSON)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal env_json: %w", err)
+	}
+	if len(srv.EnvJSON) == 0 {
+		envBytes = []byte("{}")
+	}
+
+	const query = `
+		INSERT INTO mcp_servers (
+			user_id, name, image, endpoint, container_id, env_json, status, rate_limit_per_min
+		) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
+		RETURNING id, created_at, updated_at`
+
+	created := *srv
+	var statusStr string
+	err = r.pool.QueryRow(
+		ctx,
+		query,
+		srv.UserID,
+		srv.Name,
+		srv.Image,
+		srv.Endpoint,
+		srv.ContainerID,
+		envBytes,
+		string(srv.Status),
+		srv.RateLimitPerMin,
+	).Scan(&created.ID, &created.CreatedAt, &created.UpdatedAt)
+	if err != nil {
+		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == pgerrcode.UniqueViolation {
+			return nil, fmt.Errorf("failed to create mcp server: %w", domain.ErrServerAlreadyExist)
+		}
+		return nil, fmt.Errorf("failed to create mcp server: %w", err)
+	}
+
+	created.Status = domain.ServerStatus(statusStr)
+	if created.Status == "" {
+		created.Status = srv.Status
+	}
+	if created.EnvJSON == nil {
+		created.EnvJSON = map[string]string{}
+	}
+
+	return &created, nil
+}
+
+func (r *MCPServersRepository) ListByUserID(ctx context.Context, userID int64) ([]domain.MCPServer, error) {
+	const query = `
+		SELECT
+			id, user_id, name, image, endpoint, container_id,
+			env_json, status, rate_limit_per_min, created_at, updated_at
+		FROM mcp_servers
+		WHERE user_id = $1
+		ORDER BY created_at DESC, id DESC`
+
+	rows, err := r.pool.Query(ctx, query, userID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list mcp servers: %w", err)
+	}
+	defer rows.Close()
+
+	servers := make([]domain.MCPServer, 0)
+	for rows.Next() {
+		var s domain.MCPServer
+		var statusStr string
+		var envRaw []byte
+
+		err := rows.Scan(
+			&s.ID,
+			&s.UserID,
+			&s.Name,
+			&s.Image,
+			&s.Endpoint,
+			&s.ContainerID,
+			&envRaw,
+			&statusStr,
+			&s.RateLimitPerMin,
+			&s.CreatedAt,
+			&s.UpdatedAt,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan mcp server: %w", err)
+		}
+
+		envMap := make(map[string]string)
+		if len(envRaw) > 0 {
+			if err := json.Unmarshal(envRaw, &envMap); err != nil {
+				return nil, fmt.Errorf("failed to unmarshal env_json: %w", err)
+			}
+		}
+
+		s.EnvJSON = envMap
+		s.Status = domain.ServerStatus(statusStr)
+		servers = append(servers, s)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate mcp servers: %w", err)
+	}
+
+	return servers, nil
+}
+
+func (r *MCPServersRepository) DeleteByUserAndName(ctx context.Context, userID int64, name string) error {
+	const query = `DELETE FROM mcp_servers WHERE user_id = $1 AND name = $2`
+
+	tag, err := r.pool.Exec(ctx, query, userID, name)
+	if err != nil {
+		return fmt.Errorf("failed to delete mcp server: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("failed to delete mcp server: %w", domain.ErrServerNotFound)
+	}
+
+	return nil
+}
+
+==> ./internal/handlers/handlers.go <==
+package http
+
+import (
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"net/http"
+	"net/url"
+	"regexp"
+	"sprint1/domain"
+	"strings"
+	"time"
+)
+
+var validServerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{1,62}$`)
+
+type serversService interface {
+	CreateServer(ctx context.Context, srv domain.MCPServer) (*domain.MCPServer, error)
+	ListServers(ctx context.Context, userID int64) ([]domain.MCPServer, error)
+}
+
+type authProvider interface {
+	AuthenticateBearer(ctx context.Context, authHeader string) (*domain.APIKey, error)
+}
+
+type apiKeyCtxKey struct{}
+
+type ServersHandler struct {
+	service serversService
+	auth    authProvider
+}
+
+func NewServersHandler(service serversService, auth authProvider) *ServersHandler {
+	return &ServersHandler{service: service, auth: auth}
+}
+
+func (h *ServersHandler) AuthMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key, err := h.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+		if err != nil {
+			writeErr(w, http.StatusUnauthorized, "invalid or missing api key")
+			return
+		}
+		ctx := context.WithValue(r.Context(), apiKeyCtxKey{}, *key)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+type createServerReq struct {
+	Name            string            `json:"name"`
+	Image           string            `json:"image"`
+	Endpoint        string            `json:"endpoint"`
+	Env             map[string]string `json:"env"`
+	RateLimitPerMin int               `json:"rate_limit_per_min"`
+}
+
+func validateCreateServerReq(req createServerReq) string {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return "name is required"
+	}
+	if !validServerName.MatchString(name) {
+		return "name must be 2..63 chars and contain only letters, digits, '_' or '-'"
+	}
+
+	image := strings.TrimSpace(req.Image)
+	endpoint := strings.TrimSpace(req.Endpoint)
+	if image == "" && endpoint == "" {
+		return "either image or endpoint must be provided"
+	}
+	if endpoint != "" {
+		parsed, err := url.ParseRequestURI(endpoint)
+		if err != nil || parsed.Host == "" {
+			return "endpoint must be a valid url"
+		}
+	}
+
+	if req.RateLimitPerMin < 0 {
+		return "rate_limit_per_min must be greater than or equal to 0"
+	}
+
+	for k := range req.Env {
+		if strings.TrimSpace(k) == "" {
+			return "env keys must not be empty"
+		}
+	}
+
+	return ""
+}
+
+type serverDTO struct {
+	ID              int64               `json:"id"`
+	UserID          int64               `json:"user_id"`
+	Name            string              `json:"name"`
+	Image           string              `json:"image"`
+	Endpoint        string              `json:"endpoint"`
+	ContainerID     string              `json:"container_id"`
+	Env             map[string]string   `json:"env"`
+	Status          domain.ServerStatus `json:"status"`
+	RateLimitPerMin int                 `json:"rate_limit_per_min"`
+	CreatedAt       time.Time           `json:"created_at"`
+	UpdatedAt       time.Time           `json:"updated_at"`
+}
+
+func toServerDTO(s domain.MCPServer) serverDTO {
+	return serverDTO{
+		ID:              s.ID,
+		UserID:          s.UserID,
+		Name:            s.Name,
+		Image:           s.Image,
+		Endpoint:        s.Endpoint,
+		ContainerID:     s.ContainerID,
+		Env:             s.EnvJSON,
+		Status:          s.Status,
+		RateLimitPerMin: s.RateLimitPerMin,
+		CreatedAt:       s.CreatedAt,
+		UpdatedAt:       s.UpdatedAt,
+	}
+}
+
+func (h *ServersHandler) Create(w http.ResponseWriter, r *http.Request) {
+	key, ok := r.Context().Value(apiKeyCtxKey{}).(domain.APIKey)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req createServerReq
+	if err := json.UnmarshalRead(r.Body, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	if msg := validateCreateServerReq(req); msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
+
+	created, err := h.service.CreateServer(r.Context(), domain.MCPServer{
+		UserID:          key.UserID,
+		Name:            req.Name,
+		Image:           req.Image,
+		Endpoint:        req.Endpoint,
+		EnvJSON:         req.Env,
+		RateLimitPerMin: req.RateLimitPerMin,
+	})
+	if err != nil {
+		if errors.Is(err, domain.ErrServerAlreadyExist) {
+			writeErr(w, http.StatusConflict, "server with this name already exists")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.MarshalWrite(w, toServerDTO(*created))
+}
+
+func (h *ServersHandler) List(w http.ResponseWriter, r *http.Request) {
+	key, ok := r.Context().Value(apiKeyCtxKey{}).(domain.APIKey)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	list, err := h.service.ListServers(r.Context(), key.UserID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	items := make([]serverDTO, 0, len(list))
+	for _, s := range list {
+		items = append(items, toServerDTO(s))
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.MarshalWrite(w, map[string]any{"servers": items})
+}
+
+func writeErr(w http.ResponseWriter, statusCode int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	_ = json.MarshalWrite(w, map[string]any{
+		"message": msg,
+	})
+}
+
+==> ./internal/services/api_keys.go <==
+package services
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"sprint1/domain"
+	"strings"
+	"time"
+)
+
+const apiKeyPrefix = "mcp_live_"
+
+type apiKeysRepository interface {
+	Create(ctx context.Context, key *domain.APIKey) (*domain.APIKey, error)
+	FindByKeyHash(ctx context.Context, keyHash string) (*domain.APIKey, error)
+}
+
+type apiKeysCache interface {
+	GetAPIKey(hash string) (domain.APIKey, bool)
+	SetAPIKey(hash string, k domain.APIKey)
+	DeleteAPIKey(hash string)
+}
+
+type APIKeysService struct {
+	repo  apiKeysRepository
+	cache apiKeysCache
+}
+
+func NewAPIKeysService(repo apiKeysRepository, cache apiKeysCache) *APIKeysService {
+	return &APIKeysService{repo: repo, cache: cache}
+}
+
+func HashToken(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *APIKeysService) IssueKey(ctx context.Context, userID int64, label string, rateLimit int, expiresAt *time.Time) (*domain.APIKey, string, error) {
+	if userID <= 0 {
+		return nil, "", errors.New("invalid user id")
+	}
+	if rateLimit <= 0 {
+		rateLimit = 60
+	}
+
+	rawBytes := make([]byte, 24)
+	if _, err := rand.Read(rawBytes); err != nil {
+		return nil, "", fmt.Errorf("failed to generate key bytes: %w", err)
+	}
+
+	rawToken := apiKeyPrefix + hex.EncodeToString(rawBytes)
+	hash := HashToken(rawToken)
+	prefix := rawToken[:16]
+
+	created, err := s.repo.Create(ctx, &domain.APIKey{
+		UserID:          userID,
+		KeyHash:         hash,
+		KeyPrefix:       prefix,
+		Label:           strings.TrimSpace(label),
+		RateLimitPerMin: rateLimit,
+		IsActive:        true,
+		ExpiresAt:       expiresAt,
+	})
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to issue api key: %w", err)
+	}
+
+	if s.cache != nil {
+		s.cache.SetAPIKey(hash, *created)
+	}
+
+	return created, rawToken, nil
+}
+
+func (s *APIKeysService) FindByKeyHash(ctx context.Context, keyHash string) (*domain.APIKey, error) {
+	if keyHash == "" {
+		return nil, fmt.Errorf("failed to find api key: %w", domain.ErrUnauthorized)
+	}
+
+	now := time.Now()
+
+	if s.cache != nil {
+		if cached, ok := s.cache.GetAPIKey(keyHash); ok {
+			if !cached.IsValid(now) {
+				s.cache.DeleteAPIKey(keyHash)
+				return nil, fmt.Errorf("failed to validate api key: %w", domain.ErrAPIKeyInactive)
+			}
+			return &cached, nil
+		}
+	}
+
+	key, err := s.repo.FindByKeyHash(ctx, keyHash)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find api key: %w", err)
+	}
+
+	if !key.IsValid(now) {
+		return nil, fmt.Errorf("failed to validate api key: %w", domain.ErrAPIKeyInactive)
+	}
+
+	if s.cache != nil {
+		s.cache.SetAPIKey(keyHash, *key)
+	}
+
+	return key, nil
+}
+
+func (s *APIKeysService) AuthenticateBearer(ctx context.Context, authHeader string) (*domain.APIKey, error) {
+	rawToken, ok := strings.CutPrefix(strings.TrimSpace(authHeader), "Bearer ")
+	if !ok || strings.TrimSpace(rawToken) == "" {
+		return nil, fmt.Errorf("missing bearer token: %w", domain.ErrUnauthorized)
+	}
+
+	key, err := s.FindByKeyHash(ctx, HashToken(strings.TrimSpace(rawToken)))
+	if err != nil {
+		return nil, fmt.Errorf("invalid bearer token: %w", domain.ErrUnauthorized)
+	}
+
+	return key, nil
+}
+
+==> ./internal/services/users.go <==
+package services
+
+import (
+	"context"
+
+	"sprint1/domain"
+)
+
+type usersRepo interface {
+	Create(ctx context.Context, name string) (*domain.User, error)
+	GetByID(ctx context.Context, id int64) (*domain.User, error)
+	GetByUsername(ctx context.Context, username string) (*domain.User, error)
+}
+
+type UserService struct {
+	repo usersRepo
+}
+
+func NewUserRepo(repo usersRepo) *UserService {
+	return &UserService{repo: repo}
+}
+
+func (r *UserService) Create(ctx context.Context, name string) (*domain.User, error) {
+	return r.repo.Create(ctx, name)
+}
+
+func (r *UserService) GetByID(ctx context.Context, id int64) (*domain.User, error) {
+	return r.repo.GetByID(ctx, id)
+}
+
+func (r *UserService) GetByUsername(ctx context.Context, name string) (*domain.User, error) {
+	return r.repo.GetByUsername(ctx, name)
+}
+
+==> ./internal/services/mcp_server.go <==
+package services
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sprint1/domain"
+	"strings"
+)
+
+type mcpServersRepository interface {
+	Create(ctx context.Context, srv *domain.MCPServer) (*domain.MCPServer, error)
+	ListByUserID(ctx context.Context, userID int64) ([]domain.MCPServer, error)
+	DeleteByUserAndName(ctx context.Context, userID int64, name string) error
+}
+
+type serversCache interface {
+	GetUserServers(userID int64) ([]domain.MCPServer, bool)
+	SetUserServers(userID int64, list []domain.MCPServer)
+	InvalidateUser(userID int64)
+	InvalidateServer(userID int64, serverName string)
+}
+
+type MCPServersService struct {
+	repo  mcpServersRepository
+	cache serversCache
+}
+
+func NewMCPServersService(repo mcpServersRepository, cache serversCache) *MCPServersService {
+	return &MCPServersService{repo: repo, cache: cache}
+}
+
+func (s *MCPServersService) CreateServer(ctx context.Context, srv domain.MCPServer) (*domain.MCPServer, error) {
+	rateLimit := srv.RateLimitPerMin
+	if rateLimit == 0 {
+		rateLimit = 60
+	}
+
+	envMap := make(map[string]string, len(srv.EnvJSON))
+	for k, v := range srv.EnvJSON {
+		envMap[strings.TrimSpace(k)] = v
+	}
+
+	created, err := s.repo.Create(ctx, &domain.MCPServer{
+		UserID:          srv.UserID,
+		Name:            strings.TrimSpace(srv.Name),
+		Image:           strings.TrimSpace(srv.Image),
+		Endpoint:        strings.TrimSpace(srv.Endpoint),
+		EnvJSON:         envMap,
+		Status:          domain.ServerStatusPending,
+		RateLimitPerMin: rateLimit,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create mcp server: %w", err)
+	}
+
+	if s.cache != nil {
+		s.cache.InvalidateUser(srv.UserID)
+	}
+
+	return created, nil
+}
+
+func (s *MCPServersService) ListServers(ctx context.Context, userID int64) ([]domain.MCPServer, error) {
+	if s.cache != nil {
+		if cached, ok := s.cache.GetUserServers(userID); ok {
+			return cached, nil
+		}
+	}
+
+	list, err := s.repo.ListByUserID(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list mcp servers: %w", err)
+	}
+
+	if s.cache != nil {
+		s.cache.SetUserServers(userID, list)
+	}
+
+	return list, nil
+}
+
+func (s *MCPServersService) DeleteServer(ctx context.Context, userID int64, name string) error {
+	cleanName := strings.TrimSpace(name)
+	if cleanName == "" {
+		return errors.New("server name is required")
+	}
+
+	if err := s.repo.DeleteByUserAndName(ctx, userID, cleanName); err != nil {
+		return fmt.Errorf("failed to delete mcp server: %w", err)
+	}
+
+	if s.cache != nil {
+		s.cache.InvalidateServer(userID, cleanName)
+	}
+
+	return nil
+}
+
+==> ./internal/cache/cache.go <==
+package cache
+
+import (
+	"fmt"
+	"sprint1/domain"
+	"strings"
+	"sync"
+	"time"
+)
+
+type ToolRoute struct {
+	ServerName string
+	ToolName   string
+	Endpoint   string
+}
+
+type cacheItem[T any] struct {
+	val       T
+	expiresAt time.Time
+}
+
+type store[K comparable, V any] struct {
+	mu    sync.RWMutex
+	ttl   time.Duration
+	items map[K]cacheItem[V]
+}
+
+func newStore[K comparable, V any](ttl time.Duration) *store[K, V] {
+	return &store[K, V]{
+		ttl:   ttl,
+		items: make(map[K]cacheItem[V]),
+	}
+}
+
+func (s *store[K, V]) get(key K, now time.Time) (V, bool) {
+	var zero V
+	s.mu.RLock()
+	it, ok := s.items[key]
+	s.mu.RUnlock()
+	if !ok {
+		return zero, false
+	}
+	if !now.Before(it.expiresAt) {
+		s.mu.Lock()
+		if cur, exists := s.items[key]; exists && !now.Before(cur.expiresAt) {
+			delete(s.items, key)
+		}
+		s.mu.Unlock()
+		return zero, false
+	}
+	return it.val, true
+}
+
+func (s *store[K, V]) set(key K, val V, now time.Time) {
+	s.mu.Lock()
+	s.items[key] = cacheItem[V]{val: val, expiresAt: now.Add(s.ttl)}
+	s.mu.Unlock()
+}
+
+func (s *store[K, V]) del(key K) {
+	s.mu.Lock()
+	delete(s.items, key)
+	s.mu.Unlock()
+}
+
+type Cache struct {
+	now         func() time.Time
+	apiKeys     *store[string, domain.APIKey]
+	userServers *store[int64, []domain.MCPServer]
+	userTools   *store[int64, []ToolRoute]
+	routes      *store[string, string]
+}
+
+func NewCache(keyTTL, serversTTL, routeTTL time.Duration) *Cache {
+	return &Cache{
+		now:         time.Now,
+		apiKeys:     newStore[string, domain.APIKey](keyTTL),
+		userServers: newStore[int64, []domain.MCPServer](serversTTL),
+		userTools:   newStore[int64, []ToolRoute](serversTTL),
+		routes:      newStore[string, string](routeTTL),
+	}
+}
+
+func (c *Cache) GetAPIKey(hash string) (domain.APIKey, bool) {
+	return c.apiKeys.get(hash, c.now())
+}
+
+func (c *Cache) SetAPIKey(hash string, k domain.APIKey) {
+	c.apiKeys.set(hash, k, c.now())
+}
+
+func (c *Cache) DeleteAPIKey(hash string) {
+	c.apiKeys.del(hash)
+}
+
+func (c *Cache) GetUserServers(userID int64) ([]domain.MCPServer, bool) {
+	list, ok := c.userServers.get(userID, c.now())
+	if !ok {
+		return nil, false
+	}
+	cp := make([]domain.MCPServer, len(list))
+	copy(cp, list)
+	return cp, true
+}
+
+func (c *Cache) SetUserServers(userID int64, list []domain.MCPServer) {
+	cp := make([]domain.MCPServer, len(list))
+	copy(cp, list)
+	c.userServers.set(userID, cp, c.now())
+}
+
+func (c *Cache) GetUserTools(userID int64) ([]ToolRoute, bool) {
+	list, ok := c.userTools.get(userID, c.now())
+	if !ok {
+		return nil, false
+	}
+	cp := make([]ToolRoute, len(list))
+	copy(cp, list)
+	return cp, true
+}
+
+func (c *Cache) SetUserTools(userID int64, list []ToolRoute) {
+	cp := make([]ToolRoute, len(list))
+	copy(cp, list)
+	c.userTools.set(userID, cp, c.now())
+}
+
+func (c *Cache) GetRoute(userID int64, serverName, toolName string) (string, bool) {
+	k := fmt.Sprintf("%d:%s__%s", userID, serverName, toolName)
+	return c.routes.get(k, c.now())
+}
+
+func (c *Cache) SetRoute(userID int64, serverName, toolName, endpoint string) {
+	k := fmt.Sprintf("%d:%s__%s", userID, serverName, toolName)
+	c.routes.set(k, endpoint, c.now())
+}
+
+func (c *Cache) InvalidateUser(userID int64) {
+	c.userServers.del(userID)
+	c.userTools.del(userID)
+
+	prefix := fmt.Sprintf("%d:", userID)
+	c.routes.mu.Lock()
+	for k := range c.routes.items {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.routes.items, k)
+		}
+	}
+	c.routes.mu.Unlock()
+}
+
+func (c *Cache) InvalidateServer(userID int64, serverName string) {
+	c.userServers.del(userID)
+	c.userTools.del(userID)
+
+	prefix := fmt.Sprintf("%d:%s__", userID, serverName)
+	c.routes.mu.Lock()
+	for k := range c.routes.items {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.routes.items, k)
+		}
+	}
+	c.routes.mu.Unlock()
+}
+
+==> ./cmd/main.go <==
