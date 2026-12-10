@@ -8,6 +8,7 @@ import (
 	"sprint1/domain"
 
 	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -65,6 +66,75 @@ func (r *MCPServersRepository) Create(ctx context.Context, srv *domain.MCPServer
 	}
 
 	return &created, nil
+}
+
+func (r *MCPServersRepository) GetByUserAndName(cxt context.Context, userId int64, name string) (*domain.MCPServer, error) {
+	const query = `
+		SELECT
+			id, user_id, name, image, endpoint, container_id,
+			env_json, status, rate_limit_per_min, created_at, updated_at
+		FROM mcp_servers
+		WHERE user_id = $1 AND name = $2
+	`
+
+	var s domain.MCPServer
+	var statusStr string
+	var envRaw []byte
+
+	err := r.pool.QueryRow(cxt, query, userId, name).Scan(
+		&s.ID,
+		&s.UserID,
+		&s.Name,
+		&s.Image,
+		&s.Endpoint,
+		&s.ContainerID,
+		&envRaw,
+		&s.RateLimitPerMin,
+		&s.CreatedAt,
+		&s.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("failed to get mcp server: %w", domain.ErrServerNotFound)
+		}
+		return nil, fmt.Errorf("failed to get mcp server: %w", err)
+	}
+
+	envMap := make(map[string]string)
+	if len(envRaw) > 0 {
+		if err := json.Unmarshal(envRaw, &envMap); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal env_json: %w", err)
+		}
+	}
+
+	s.EnvJSON = envMap
+	s.Status = domain.ServerStatus(statusStr)
+	return &s, nil
+}
+
+func (r *MCPServersRepository) UpdateContainer(
+	ctx context.Context,
+	id int64,
+	containerID string,
+	endpoint string,
+	status domain.ServerStatus,
+) error {
+	const query = `
+		UPDATE mcp_servers
+		SET containerID = $2,
+			endpoint = $3,
+			status = $4,
+			updated_at = NOW()
+		WHERE id = $1
+	`
+	tag, err := r.pool.Exec(ctx, query, id, containerID, endpoint, string(status))
+	if err != nil {
+		return fmt.Errorf("failed to update mcp server container: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("failed to update mcp server container: %w", domain.ErrServerNotFound)
+	}
+	return nil
 }
 
 func (r *MCPServersRepository) ListByUserID(ctx context.Context, userID int64) ([]domain.MCPServer, error) {

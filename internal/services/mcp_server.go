@@ -5,11 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"sprint1/domain"
+	"sprint1/internal/dockerdisp"
+	"strconv"
 	"strings"
+	"time"
 )
 
 type mcpServersRepository interface {
 	Create(ctx context.Context, srv *domain.MCPServer) (*domain.MCPServer, error)
+	GetByUserAndName(ctx context.Context, userID int64, name string) (*domain.MCPServer, error)
+	UpdateContainer(ctx context.Context, id int64, containerID string, endpoint string, status domain.ServerStatus) error
 	ListByUserID(ctx context.Context, userID int64) ([]domain.MCPServer, error)
 	DeleteByUserAndName(ctx context.Context, userID int64, name string) error
 }
@@ -21,13 +26,23 @@ type serversCache interface {
 	InvalidateServer(userID int64, serverName string)
 }
 
-type MCPServersService struct {
-	repo  mcpServersRepository
-	cache serversCache
+type containerDispatcher interface {
+	RunContainer(ctx context.Context, req dockerdisp.RunRequest) (dockerdisp.RunResult, error)
+	StopAndRemove(ctx context.Context, containerID string) error
 }
 
-func NewMCPServersService(repo mcpServersRepository, cache serversCache) *MCPServersService {
-	return &MCPServersService{repo: repo, cache: cache}
+type MCPServersService struct {
+	repo       mcpServersRepository
+	cache      serversCache
+	dispatcher containerDispatcher
+}
+
+func NewMCPServersService(repo mcpServersRepository, cache serversCache, dispatcher containerDispatcher) *MCPServersService {
+	return &MCPServersService{
+		repo:       repo,
+		cache:      cache,
+		dispatcher: dispatcher,
+	}
 }
 
 func (s *MCPServersService) CreateServer(ctx context.Context, srv domain.MCPServer) (*domain.MCPServer, error) {
@@ -36,6 +51,10 @@ func (s *MCPServersService) CreateServer(ctx context.Context, srv domain.MCPServ
 		rateLimit = 60
 	}
 
+	cleanName := strings.TrimSpace(srv.Name)
+	cleanImage := strings.TrimSpace(srv.Image)
+	cleanEndpoint := strings.TrimSpace(srv.Endpoint)
+
 	envMap := make(map[string]string, len(srv.EnvJSON))
 	for k, v := range srv.EnvJSON {
 		envMap[strings.TrimSpace(k)] = v
@@ -43,15 +62,52 @@ func (s *MCPServersService) CreateServer(ctx context.Context, srv domain.MCPServ
 
 	created, err := s.repo.Create(ctx, &domain.MCPServer{
 		UserID:          srv.UserID,
-		Name:            strings.TrimSpace(srv.Name),
-		Image:           strings.TrimSpace(srv.Image),
-		Endpoint:        strings.TrimSpace(srv.Endpoint),
+		Name:            cleanName,
+		Image:           cleanImage,
+		Endpoint:        cleanEndpoint,
 		EnvJSON:         envMap,
 		Status:          domain.ServerStatusPending,
 		RateLimitPerMin: rateLimit,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create mcp server: %w", err)
+	}
+
+	if cleanImage != "" && s.dispatcher != nil {
+		port := parsePort(envMap["PORT"], 8080)
+		containerName := fmt.Sprintf("mcp-u%d-%s", srv.UserID, cleanName)
+
+		runRes, runErr := s.dispatcher.RunContainer(ctx, dockerdisp.RunRequest{
+			ContainerName: containerName,
+			Image:         cleanImage,
+			Port:          port,
+			Env:           envMap,
+		})
+		if runErr != nil {
+			_ = s.repo.DeleteByUserAndName(ctx, srv.UserID, cleanName)
+			return nil, fmt.Errorf("failed to run container for server %q: %w", cleanName, runErr)
+		}
+
+		endpoint := cleanEndpoint
+		if endpoint == "" {
+			endpoint = strings.TrimRight(runRes.TargetURL, "/") + "/mcp"
+		}
+
+		if updErr := s.repo.UpdateContainer(ctx, created.ID, runRes.ContainerID, endpoint, domain.ServerStatusRunning); updErr != nil {
+			_ = s.dispatcher.StopAndRemove(ctx, runRes.ContainerID)
+			_ = s.repo.DeleteByUserAndName(ctx, srv.UserID, cleanName)
+			return nil, fmt.Errorf("failed to update container info: %w", updErr)
+		}
+
+		created.ContainerID = runRes.ContainerID
+		created.Endpoint = endpoint
+		created.Status = domain.ServerStatusRunning
+		created.UpdatedAt = time.Now()
+	} else if cleanEndpoint != "" {
+		if updErr := s.repo.UpdateContainer(ctx, created.ID, "", cleanEndpoint, domain.ServerStatusRunning); updErr == nil {
+			created.Status = domain.ServerStatusRunning
+			created.UpdatedAt = time.Now()
+		}
 	}
 
 	if s.cache != nil {
@@ -95,4 +151,12 @@ func (s *MCPServersService) DeleteServer(ctx context.Context, userID int64, name
 	}
 
 	return nil
+}
+
+func parsePort(raw string, fallback int) int {
+	p, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || p <= 0 || p > 65535 {
+		return fallback
+	}
+	return p
 }

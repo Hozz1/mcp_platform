@@ -11,8 +11,11 @@ import (
 	"syscall"
 	"time"
 
+	"sprint1/internal/authlimit"
 	"sprint1/internal/cache"
+	"sprint1/internal/dockerdisp"
 	handlers "sprint1/internal/handlers"
+	"sprint1/internal/mcpproxy"
 	"sprint1/internal/repositories"
 	"sprint1/internal/services"
 	postgres "sprint1/internal/storage"
@@ -55,24 +58,33 @@ func main() {
 	}
 	defer pool.Close()
 
+	dockerDisp, err := dockerdisp.New(os.Getenv("MCP_NETWORK"))
+	if err != nil {
+		logger.Error("failed to initialize docker dispatcher", "err", err)
+		os.Exit(1)
+	}
+	defer dockerDisp.Close()
+
 	memCache := cache.NewCache(keyCacheTTL, serversCacheTTL, routeCacheTTL)
 
 	// Repositories
 	usersRepo := repositories.NewUserRepo(pool)
 	apiKeysRepo := repositories.NewAPIKeysRepository(pool)
 	serversRepo := repositories.NewMCPServersRepository(pool)
-	_ = repositories.NewCallLogRepo(pool)
+	callLogRepo := repositories.NewCallLogRepo(pool)
 
 	// Services
 	usersSvc := services.NewUserRepo(usersRepo)
 	apiKeysSvc := services.NewAPIKeysService(apiKeysRepo, memCache)
-	serversSvc := services.NewMCPServersService(serversRepo, memCache)
+	serversSvc := services.NewMCPServersService(serversRepo, memCache, dockerDisp)
 	authSvc := services.NewAuthService(usersSvc, apiKeysSvc)
 
 	// HTTP routing
 	authHandler := handlers.NewAuthHandler(authSvc)
 	keysHandler := handlers.NewKeysHandler(apiKeysSvc)
 	serversHandler := handlers.NewServersHandler(serversSvc, apiKeysSvc)
+	limiter := authlimit.NewMemoryLimiter(time.Minute)
+	mcpProxy := mcpproxy.New(apiKeysSvc, serversSvc, memCache, limiter, callLogRepo, 5*time.Second)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /register", authHandler.Register)
@@ -80,6 +92,7 @@ func main() {
 	mux.Handle("POST /servers", serversHandler.AuthMiddleware(http.HandlerFunc(serversHandler.Create)))
 	mux.Handle("GET /servers", serversHandler.AuthMiddleware(http.HandlerFunc(serversHandler.List)))
 	mux.Handle("DELETE /servers/{name}", serversHandler.AuthMiddleware(http.HandlerFunc(serversHandler.Delete)))
+	mux.Handle("POST /mcp", mcpProxy)
 
 	httpAddr := os.Getenv("PORT")
 	if httpAddr == "" {

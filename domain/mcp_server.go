@@ -9,6 +9,8 @@ type ServerStatus string
 
 const (
 	ServerStatusPending ServerStatus = "pending"
+	ServerStatusRunning ServerStatus = "running"
+	ServerStatusFailed  ServerStatus = "failed"
 )
 
 type MCPServer struct {
