@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"net/http"
 	"sprint1/domain"
+	"sprint1/internal/authlimit"
 	"strings"
 	"time"
 )
@@ -38,7 +39,7 @@ type createKeyResp struct {
 }
 
 func (h *KeysHandler) Create(w http.ResponseWriter, r *http.Request) {
-	key, ok := r.Context().Value(apiKeyCtxKey{}).(domain.APIKey)
+	key, ok := authlimit.APIKeyFromContext(r.Context())
 	if !ok || key.UserID <= 0 {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return

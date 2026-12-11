@@ -83,16 +83,43 @@ func main() {
 	authHandler := handlers.NewAuthHandler(authSvc)
 	keysHandler := handlers.NewKeysHandler(apiKeysSvc)
 	serversHandler := handlers.NewServersHandler(serversSvc, apiKeysSvc)
+	authMiddleware := authlimit.AuthMiddleware(
+    apiKeysSvc.AuthenticateBearer,
+)
 	limiter := authlimit.NewMemoryLimiter(time.Minute)
 	mcpProxy := mcpproxy.New(apiKeysSvc, serversSvc, memCache, limiter, callLogRepo, 5*time.Second)
+	callLogsHandler := handlers.NewCallLogsHandler(callLogRepo)
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /register", authHandler.Register)
-	mux.Handle("POST /keys", serversHandler.AuthMiddleware(http.HandlerFunc(keysHandler.Create)))
-	mux.Handle("POST /servers", serversHandler.AuthMiddleware(http.HandlerFunc(serversHandler.Create)))
-	mux.Handle("GET /servers", serversHandler.AuthMiddleware(http.HandlerFunc(serversHandler.List)))
-	mux.Handle("DELETE /servers/{name}", serversHandler.AuthMiddleware(http.HandlerFunc(serversHandler.Delete)))
-	mux.Handle("POST /mcp", mcpProxy)
+mux := http.NewServeMux()
+
+mux.HandleFunc("POST /register", authHandler.Register)
+
+mux.Handle(
+    "POST /keys",
+    authMiddleware(http.HandlerFunc(keysHandler.Create)),
+)
+
+mux.Handle(
+    "POST /servers",
+    authMiddleware(http.HandlerFunc(serversHandler.Create)),
+)
+
+mux.Handle(
+    "GET /servers",
+    authMiddleware(http.HandlerFunc(serversHandler.List)),
+)
+
+mux.Handle(
+    "DELETE /servers/{name}",
+    authMiddleware(http.HandlerFunc(serversHandler.Delete)),
+)
+
+mux.Handle(
+    "GET /logs",
+    authMiddleware(http.HandlerFunc(callLogsHandler.List)),
+)
+
+mux.Handle("POST /mcp", mcpProxy)
 
 	httpAddr := os.Getenv("PORT")
 	if httpAddr == "" {

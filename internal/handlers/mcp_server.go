@@ -10,6 +10,7 @@ import (
 	"sprint1/domain"
 	"strings"
 	"time"
+	"sprint1/internal/authlimit"
 )
 
 var validServerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{1,62}$`)
@@ -24,8 +25,6 @@ type authProvider interface {
 	AuthenticateBearer(ctx context.Context, authHeader string) (*domain.APIKey, error)
 }
 
-type apiKeyCtxKey struct{}
-
 type ServersHandler struct {
 	service serversService
 	auth    authProvider
@@ -33,18 +32,6 @@ type ServersHandler struct {
 
 func NewServersHandler(service serversService, auth authProvider) *ServersHandler {
 	return &ServersHandler{service: service, auth: auth}
-}
-
-func (h *ServersHandler) AuthMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		key, err := h.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
-		if err != nil {
-			writeErr(w, http.StatusUnauthorized, "invalid or missing api key")
-			return
-		}
-		ctx := context.WithValue(r.Context(), apiKeyCtxKey{}, *key)
-		next.ServeHTTP(w, r.WithContext(ctx))
-	})
 }
 
 type createServerReq struct {
@@ -120,7 +107,7 @@ func toServerDTO(s domain.MCPServer) serverDTO {
 }
 
 func (h *ServersHandler) Create(w http.ResponseWriter, r *http.Request) {
-	key, ok := r.Context().Value(apiKeyCtxKey{}).(domain.APIKey)
+	key, ok := authlimit.APIKeyFromContext(r.Context())
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
@@ -160,7 +147,7 @@ func (h *ServersHandler) Create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *ServersHandler) List(w http.ResponseWriter, r *http.Request) {
-	key, ok := r.Context().Value(apiKeyCtxKey{}).(domain.APIKey)
+	key, ok := authlimit.APIKeyFromContext(r.Context())
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
@@ -183,7 +170,7 @@ func (h *ServersHandler) List(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *ServersHandler) Delete(w http.ResponseWriter, r *http.Request) {
-	key, ok := r.Context().Value(apiKeyCtxKey{}).(domain.APIKey)
+	key, ok := authlimit.APIKeyFromContext(r.Context())
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
