@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -84,42 +85,67 @@ func main() {
 	keysHandler := handlers.NewKeysHandler(apiKeysSvc)
 	serversHandler := handlers.NewServersHandler(serversSvc, apiKeysSvc)
 	authMiddleware := authlimit.AuthMiddleware(
-    apiKeysSvc.AuthenticateBearer,
-)
+		apiKeysSvc.AuthenticateBearer,
+	)
 	limiter := authlimit.NewMemoryLimiter(time.Minute)
 	mcpProxy := mcpproxy.New(apiKeysSvc, serversSvc, memCache, limiter, callLogRepo, 5*time.Second)
 	callLogsHandler := handlers.NewCallLogsHandler(callLogRepo)
 
-mux := http.NewServeMux()
+	mux := http.NewServeMux()
 
-mux.HandleFunc("POST /register", authHandler.Register)
+	mux.HandleFunc("POST /register", authHandler.Register)
 
-mux.Handle(
-    "POST /keys",
-    authMiddleware(http.HandlerFunc(keysHandler.Create)),
-)
+	mux.Handle(
+		"POST /keys",
+		authMiddleware(http.HandlerFunc(keysHandler.Create)),
+	)
 
-mux.Handle(
-    "POST /servers",
-    authMiddleware(http.HandlerFunc(serversHandler.Create)),
-)
+	mux.Handle(
+		"POST /servers",
+		authMiddleware(http.HandlerFunc(serversHandler.Create)),
+	)
 
-mux.Handle(
-    "GET /servers",
-    authMiddleware(http.HandlerFunc(serversHandler.List)),
-)
+	mux.Handle(
+		"GET /servers",
+		authMiddleware(http.HandlerFunc(serversHandler.List)),
+	)
 
-mux.Handle(
-    "DELETE /servers/{name}",
-    authMiddleware(http.HandlerFunc(serversHandler.Delete)),
-)
+	mux.Handle(
+		"DELETE /servers/{name}",
+		authMiddleware(http.HandlerFunc(serversHandler.Delete)),
+	)
 
-mux.Handle(
-    "GET /logs",
-    authMiddleware(http.HandlerFunc(callLogsHandler.List)),
-)
+	mux.Handle(
+		"GET /logs",
+		authMiddleware(http.HandlerFunc(callLogsHandler.List)),
+	)
 
-mux.Handle("POST /mcp", mcpProxy)
+	mux.Handle("POST /mcp", mcpProxy)
+
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+
+		if err := pool.Ping(ctx); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status": "not_ready",
+				"error":  "database unavailable",
+			})
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
 
 	httpAddr := os.Getenv("PORT")
 	if httpAddr == "" {

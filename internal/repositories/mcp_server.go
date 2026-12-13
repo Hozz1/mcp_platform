@@ -89,6 +89,7 @@ func (r *MCPServersRepository) GetByUserAndName(cxt context.Context, userId int6
 		&s.Endpoint,
 		&s.ContainerID,
 		&envRaw,
+		&statusStr,
 		&s.RateLimitPerMin,
 		&s.CreatedAt,
 		&s.UpdatedAt,
@@ -121,7 +122,7 @@ func (r *MCPServersRepository) UpdateContainer(
 ) error {
 	const query = `
 		UPDATE mcp_servers
-		SET containerID = $2,
+		SET container_id = $2,
 			endpoint = $3,
 			status = $4,
 			updated_at = NOW()
