@@ -29,20 +29,23 @@ PLATFORM_URL   ?= http://localhost:8088
 .PHONY: help up down restart logs ps build-images build-bins test migrate demo demo-platform health db-logs db-tables clean-mcp clean
 
 help:
-	@echo "Доступные команды:"
-	@echo "  make up            - поднять инфраструктуру и сервисы через docker compose"
-	@echo "  make down          - остановить и удалить контейнеры compose"
-	@echo "  make restart       - перезапустить сервисы compose"
-	@echo "  make logs          - смотреть логи compose (TARGET=platform / nginx / postgres)"
-	@echo "  make ps            - статус сервисов compose"
-	@echo "  make build-images  - собрать образы sysinfo, mcp-notes, mcp-weather"
-	@echo "  make build-bins    - собрать локальные Go-бинарники в ./bin"
-	@echo "  make test          - запустить go test ./... и go vet ./..."
-	@echo "  make migrate       - прогнать миграции через internal/storage/migrations"
-	@echo "  make demo          - запустить standalone e2e-сценарий demo-agent"
-	@echo "  make demo-platform - запустить e2e-сценарий demo-agent против живого platform"
-	@echo "  make clean         - удалить локальные бинарники ./bin"
-
+	@echo Available targets:
+	@echo   make up            - start compose stack with --build
+	@echo   make down          - stop and remove compose containers
+	@echo   make restart       - restart compose stack
+	@echo   make logs          - tail compose logs (TARGET=platform / nginx / postgres)
+	@echo   make ps            - show compose container status
+	@echo   make build-images  - build sysinfo, mcp-notes, mcp-weather images
+	@echo   make build-bins    - build Go binaries into ./bin
+	@echo   make test          - run go vet and go test
+	@echo   make migrate       - run database migrations
+	@echo   make demo          - run standalone e2e demo-agent
+	@echo   make demo-platform - run e2e demo-agent against platform
+	@echo   make health        - check /healthz and /readyz endpoints
+	@echo   make db-logs       - show recent call_logs from PostgreSQL
+	@echo   make db-tables     - list tables in PostgreSQL
+	@echo   make clean-mcp     - force remove mcp-u* containers
+	@echo   make clean         - remove ./bin directory
 # --- Docker Compose ---
 
 up:
