@@ -18,6 +18,7 @@ go.work.sum
 
 # Environment & local secrets (keep .env.example)
 .env
+.env.e2e
 .env.local
 .env.*.local
 *.secret

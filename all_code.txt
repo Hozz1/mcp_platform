@@ -1,0 +1,3424 @@
+==> ./domain/api_keys.go <==
+package domain
+
+import (
+	"errors"
+	"time"
+)
+
+type APIKey struct {
+	ID              int64
+	UserID          int64
+	KeyHash         string
+	KeyPrefix       string
+	Label           string
+	RateLimitPerMin int
+	IsActive        bool
+	ExpiresAt       *time.Time
+	CreatedAt       time.Time
+}
+
+func (k *APIKey) IsValid(now time.Time) bool {
+	if k == nil || !k.IsActive {
+		return false
+	}
+	if k.ExpiresAt != nil && !now.Before(*k.ExpiresAt) {
+		return false
+	}
+	return true
+}
+
+var (
+	ErrApiKeyNotFound = errors.New("api key not found")
+	ErrAPIKeyInactive = errors.New("api key inactive or expired")
+	ErrAPIKeyConflict = errors.New("api key already exists")
+	ErrApiKeyConflict = ErrAPIKeyConflict
+	ErrInvalidInput   = errors.New("invalid input")
+)
+
+==> ./domain/users.go <==
+package domain
+
+import (
+	"errors"
+	"time"
+)
+
+type User struct {
+	ID        int64
+	Name      string
+	CreatedAt time.Time
+}
+
+var (
+	ErrUserNotFound = errors.New("user not found")
+	ErrUnauthorized = errors.New("unauthorized")
+)
+
+==> ./domain/call_logs.go <==
+package domain
+
+import "time"
+
+type CallLog struct {
+	ID           int64
+	UserID       *int64
+	APIKeyID     *int64
+	ServerID     *int64
+	ServerName   string
+	ToolName     string
+	Method       string
+	Status       string
+	ErrorMessage string
+	DurationMs   int64
+	CreatedAt    time.Time
+}
+
+==> ./domain/mcp_server.go <==
+package domain
+
+import (
+	"errors"
+	"time"
+)
+
+type ServerStatus string
+
+const (
+	ServerStatusPending ServerStatus = "pending"
+	ServerStatusRunning ServerStatus = "running"
+	ServerStatusFailed  ServerStatus = "failed"
+)
+
+type MCPServer struct {
+	ID              int64
+	UserID          int64
+	Name            string
+	Image           string
+	Endpoint        string
+	ContainerID     string
+	EnvJSON         map[string]string
+	Status          ServerStatus
+	RateLimitPerMin int
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+var (
+	ErrServerNotFound     = errors.New("mcp server not found")
+	ErrServerAlreadyExist = errors.New("mcp server already exists")
+)
+
+==> ./internal/storage/migrations/main.go <==
+package main
+
+import (
+	"embed"
+	"errors"
+	"log"
+	"os"
+	"strings"
+
+	"github.com/golang-migrate/migrate/v4"
+	_ "github.com/golang-migrate/migrate/v4/database/pgx/v5"
+	"github.com/golang-migrate/migrate/v4/source/iofs"
+)
+
+//go:embed *.sql
+var migrationsFS embed.FS
+
+func main() {
+	migrateDSN, err := toPGX5MigrateDSN(os.Getenv("DATABASE_URL"))
+	if err != nil {
+		log.Fatalf("invalid database irl: %v", err)
+	}
+
+	sourceDriver, err := iofs.New(migrationsFS, ".")
+	if err != nil {
+		log.Fatalf("failed to create migrations source: %v", err)
+	}
+
+	m, err := migrate.NewWithSourceInstance("iofs", sourceDriver, migrateDSN)
+	if err != nil {
+		log.Fatalf("failed to init migrator: %v", err)
+	}
+
+	if err := m.Up(); err != nil && !errors.Is(err, migrate.ErrNoChange) {
+		m.Close()
+		log.Fatalf("failed to run migrations: %v", err)
+	}
+	m.Close()
+	log.Println("database migrations applied successfully")
+
+}
+
+func toPGX5MigrateDSN(raw string) (string, error) {
+	dsn := strings.TrimSpace(raw)
+	if dsn == "" {
+		return "", errors.New("DATABASE_URL is empty")
+	}
+
+	switch {
+	case strings.HasPrefix(dsn, "pgx5://"), strings.HasPrefix(dsn, "pgx5+"):
+		return dsn, nil
+	case strings.HasPrefix(dsn, "postgres://"):
+		return "pgx5://" + strings.TrimPrefix(dsn, "postgres://"), nil
+	case strings.HasPrefix(dsn, "postgresql://"):
+		return "pgx5://" + strings.TrimPrefix(dsn, "postgresql://"), nil
+	default:
+		return dsn, nil
+	}
+
+}
+
+==> ./internal/storage/postgres.go <==
+package postgres
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type Config struct {
+	ConnTimeout     time.Duration
+	DBPath          string
+	MinIdleConns    int32
+	MaxConns        int32
+	MaxConnLifetime time.Duration
+	MaxConnIdleTime time.Duration
+}
+
+func NewClient(cfg *Config) (*pgxpool.Pool, error) {
+	const op = "postgres.NewClient"
+
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.ConnTimeout)
+	defer cancel()
+
+	config, err := pgxpool.ParseConfig(cfg.DBPath)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+
+	config.MaxConns = cfg.MaxConns
+	config.MinConns = cfg.MinIdleConns
+	config.MaxConnLifetime = cfg.MaxConnLifetime
+	config.MaxConnIdleTime = cfg.MaxConnIdleTime
+	config.ConnConfig.ConnectTimeout = cfg.ConnTimeout
+
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+
+	return pool, nil
+}
+
+==> ./internal/repositories/api_keys.go <==
+package repositories
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sprint1/domain"
+
+	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type APIKeysRepository struct {
+	pool *pgxpool.Pool
+}
+
+func NewAPIKeysRepository(pool *pgxpool.Pool) *APIKeysRepository {
+	return &APIKeysRepository{pool: pool}
+}
+
+func (r *APIKeysRepository) Create(ctx context.Context, key *domain.APIKey) (*domain.APIKey, error) {
+	const query = `
+		INSERT INTO api_keys (
+			user_id, key_hash, key_prefix, label, rate_limit_per_min, is_active, expires_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7)
+		RETURNING id, created_at`
+
+	created := *key
+	err := r.pool.QueryRow(
+		ctx,
+		query,
+		key.UserID,
+		key.KeyHash,
+		key.KeyPrefix,
+		key.Label,
+		key.RateLimitPerMin,
+		key.IsActive,
+		key.ExpiresAt,
+	).Scan(&created.ID, &created.CreatedAt)
+	if err != nil {
+		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == pgerrcode.UniqueViolation {
+			return nil, fmt.Errorf("failed to create api key: %w", domain.ErrApiKeyConflict)
+		}
+		return nil, fmt.Errorf("failed to create api key: %w", err)
+	}
+
+	return &created, nil
+}
+
+func (r *APIKeysRepository) FindByKeyHash(ctx context.Context, keyHash string) (*domain.APIKey, error) {
+	const query = `
+		SELECT
+			id, user_id, key_hash, key_prefix, label,
+			rate_limit_per_min, is_active, expires_at, created_at
+		FROM api_keys
+		WHERE key_hash = $1`
+
+	var k domain.APIKey
+	err := r.pool.QueryRow(ctx, query, keyHash).Scan(
+		&k.ID,
+		&k.UserID,
+		&k.KeyHash,
+		&k.KeyPrefix,
+		&k.Label,
+		&k.RateLimitPerMin,
+		&k.IsActive,
+		&k.ExpiresAt,
+		&k.CreatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("failed to find api key: %w", domain.ErrApiKeyNotFound)
+		}
+		return nil, fmt.Errorf("failed to find api key: %w", err)
+	}
+
+	return &k, nil
+}
+
+==> ./internal/repositories/users.go <==
+package repositories
+
+import (
+	"context"
+	"errors"
+
+	"sprint1/domain"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type UserRepo struct {
+	db *pgxpool.Pool
+}
+
+func NewUserRepo(db *pgxpool.Pool) *UserRepo {
+	return &UserRepo{db: db}
+}
+
+func (r *UserRepo) Create(ctx context.Context, username string) (*domain.User, error) {
+	query := `
+        INSERT INTO users (username)
+        VALUES ($1)
+        RETURNING id, username, created_at`
+
+	var u domain.User
+	err := r.db.QueryRow(ctx, query, username).Scan(&u.ID, &u.Name, &u.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (r *UserRepo) GetByID(ctx context.Context, id int64) (*domain.User, error) {
+	query := `SELECT id, username, created_at FROM users WHERE id = $1`
+
+	var u domain.User
+	err := r.db.QueryRow(ctx, query, id).Scan(&u.ID, &u.Name, &u.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrUserNotFound
+	}
+	return &u, err
+}
+
+func (r *UserRepo) GetByUsername(ctx context.Context, username string) (*domain.User, error) {
+	query := `SELECT id, username, created_at FROM users WHERE username = $1`
+
+	var u domain.User
+	err := r.db.QueryRow(ctx, query, username).Scan(&u.ID, &u.Name, &u.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrUserNotFound
+	}
+	return &u, err
+}
+
+==> ./internal/repositories/call_logs.go <==
+package repositories
+
+import (
+	"context"
+
+	"sprint1/domain"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type CallLogRepo struct {
+	db *pgxpool.Pool
+}
+
+func NewCallLogRepo(db *pgxpool.Pool) *CallLogRepo {
+	return &CallLogRepo{db: db}
+}
+
+func (r *CallLogRepo) Create(ctx context.Context, l *domain.CallLog) error {
+	query := `
+		INSERT INTO call_logs (user_id, api_key_id, server_id, server_name, tool_name, method, status, error_message, duration_ms)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING id, created_at`
+
+	return r.db.QueryRow(ctx, query,
+		l.UserID, l.APIKeyID, l.ServerID, l.ServerName,
+		l.ToolName, l.Method, l.Status, l.ErrorMessage, l.DurationMs,
+	).Scan(&l.ID, &l.CreatedAt)
+}
+
+func (r *CallLogRepo) ListRecent(ctx context.Context, userID int64, limit int) ([]domain.CallLog, error) {
+	query := `
+		SELECT id, user_id, api_key_id, server_id, server_name, tool_name, method, status, error_message, duration_ms, created_at
+		FROM call_logs
+		WHERE user_id = $1
+		ORDER BY created_at DESC
+		LIMIT $2`
+
+	rows, err := r.db.Query(ctx, query, userID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByName[domain.CallLog])
+}
+
+==> ./internal/repositories/mcp_server.go <==
+package repositories
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sprint1/domain"
+
+	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type MCPServersRepository struct {
+	pool *pgxpool.Pool
+}
+
+func NewMCPServersRepository(pool *pgxpool.Pool) *MCPServersRepository {
+	return &MCPServersRepository{pool: pool}
+}
+
+func (r *MCPServersRepository) Create(ctx context.Context, srv *domain.MCPServer) (*domain.MCPServer, error) {
+	envBytes, err := json.Marshal(srv.EnvJSON)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal env_json: %w", err)
+	}
+	if len(srv.EnvJSON) == 0 {
+		envBytes = []byte("{}")
+	}
+
+	const query = `
+		INSERT INTO mcp_servers (
+			user_id, name, image, endpoint, container_id, env_json, status, rate_limit_per_min
+		) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
+		RETURNING id, created_at, updated_at`
+
+	created := *srv
+	var statusStr string
+	err = r.pool.QueryRow(
+		ctx,
+		query,
+		srv.UserID,
+		srv.Name,
+		srv.Image,
+		srv.Endpoint,
+		srv.ContainerID,
+		envBytes,
+		string(srv.Status),
+		srv.RateLimitPerMin,
+	).Scan(&created.ID, &created.CreatedAt, &created.UpdatedAt)
+	if err != nil {
+		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == pgerrcode.UniqueViolation {
+			return nil, fmt.Errorf("failed to create mcp server: %w", domain.ErrServerAlreadyExist)
+		}
+		return nil, fmt.Errorf("failed to create mcp server: %w", err)
+	}
+
+	created.Status = domain.ServerStatus(statusStr)
+	if created.Status == "" {
+		created.Status = srv.Status
+	}
+	if created.EnvJSON == nil {
+		created.EnvJSON = map[string]string{}
+	}
+
+	return &created, nil
+}
+
+func (r *MCPServersRepository) GetByUserAndName(cxt context.Context, userId int64, name string) (*domain.MCPServer, error) {
+	const query = `
+		SELECT
+			id, user_id, name, image, endpoint, container_id,
+			env_json, status, rate_limit_per_min, created_at, updated_at
+		FROM mcp_servers
+		WHERE user_id = $1 AND name = $2
+	`
+
+	var s domain.MCPServer
+	var statusStr string
+	var envRaw []byte
+
+	err := r.pool.QueryRow(cxt, query, userId, name).Scan(
+		&s.ID,
+		&s.UserID,
+		&s.Name,
+		&s.Image,
+		&s.Endpoint,
+		&s.ContainerID,
+		&envRaw,
+		&s.RateLimitPerMin,
+		&s.CreatedAt,
+		&s.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("failed to get mcp server: %w", domain.ErrServerNotFound)
+		}
+		return nil, fmt.Errorf("failed to get mcp server: %w", err)
+	}
+
+	envMap := make(map[string]string)
+	if len(envRaw) > 0 {
+		if err := json.Unmarshal(envRaw, &envMap); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal env_json: %w", err)
+		}
+	}
+
+	s.EnvJSON = envMap
+	s.Status = domain.ServerStatus(statusStr)
+	return &s, nil
+}
+
+func (r *MCPServersRepository) UpdateContainer(
+	ctx context.Context,
+	id int64,
+	containerID string,
+	endpoint string,
+	status domain.ServerStatus,
+) error {
+	const query = `
+		UPDATE mcp_servers
+		SET containerID = $2,
+			endpoint = $3,
+			status = $4,
+			updated_at = NOW()
+		WHERE id = $1
+	`
+	tag, err := r.pool.Exec(ctx, query, id, containerID, endpoint, string(status))
+	if err != nil {
+		return fmt.Errorf("failed to update mcp server container: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("failed to update mcp server container: %w", domain.ErrServerNotFound)
+	}
+	return nil
+}
+
+func (r *MCPServersRepository) ListByUserID(ctx context.Context, userID int64) ([]domain.MCPServer, error) {
+	const query = `
+		SELECT
+			id, user_id, name, image, endpoint, container_id,
+			env_json, status, rate_limit_per_min, created_at, updated_at
+		FROM mcp_servers
+		WHERE user_id = $1
+		ORDER BY created_at DESC, id DESC`
+
+	rows, err := r.pool.Query(ctx, query, userID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list mcp servers: %w", err)
+	}
+	defer rows.Close()
+
+	servers := make([]domain.MCPServer, 0)
+	for rows.Next() {
+		var s domain.MCPServer
+		var statusStr string
+		var envRaw []byte
+
+		err := rows.Scan(
+			&s.ID,
+			&s.UserID,
+			&s.Name,
+			&s.Image,
+			&s.Endpoint,
+			&s.ContainerID,
+			&envRaw,
+			&statusStr,
+			&s.RateLimitPerMin,
+			&s.CreatedAt,
+			&s.UpdatedAt,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan mcp server: %w", err)
+		}
+
+		envMap := make(map[string]string)
+		if len(envRaw) > 0 {
+			if err := json.Unmarshal(envRaw, &envMap); err != nil {
+				return nil, fmt.Errorf("failed to unmarshal env_json: %w", err)
+			}
+		}
+
+		s.EnvJSON = envMap
+		s.Status = domain.ServerStatus(statusStr)
+		servers = append(servers, s)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to iterate mcp servers: %w", err)
+	}
+
+	return servers, nil
+}
+
+func (r *MCPServersRepository) DeleteByUserAndName(ctx context.Context, userID int64, name string) error {
+	const query = `DELETE FROM mcp_servers WHERE user_id = $1 AND name = $2`
+
+	tag, err := r.pool.Exec(ctx, query, userID, name)
+	if err != nil {
+		return fmt.Errorf("failed to delete mcp server: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("failed to delete mcp server: %w", domain.ErrServerNotFound)
+	}
+
+	return nil
+}
+
+==> ./internal/mcpproxy/proxy.go <==
+package mcpproxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"sprint1/domain"
+	"sprint1/internal/authlimit"
+	"sprint1/internal/cache"
+	"strings"
+	"time"
+)
+
+type keyAuthenticator interface {
+	AuthenticateBearer(ctx context.Context, authHeader string) (*domain.APIKey, error)
+}
+
+type serversProvider interface {
+	ListServers(ctx context.Context, userID int64) ([]domain.MCPServer, error)
+}
+
+type toolsCache interface {
+	GetUserTools(userID int64) ([]cache.ToolRoute, bool)
+	SetUserTools(userId int64, list []cache.ToolRoute)
+	SetRoute(userID int64, serverName, toolName, endpoint string)
+}
+
+type callLogsWriter interface {
+	Create(ctx context.Context, l *domain.CallLog) error
+}
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      any             `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type callToolParams struct {
+	Name string `json:"name"`
+}
+
+type toolsListResponse struct {
+	Result struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+	} `json:"result"`
+}
+
+type Proxy struct {
+	auth       keyAuthenticator
+	servers    serversProvider
+	cache      toolsCache
+	limiter    authlimit.RateLimiter
+	callLogs   callLogsWriter
+	httpClient *http.Client
+}
+
+func New(
+	auth keyAuthenticator,
+	servers serversProvider,
+	cache toolsCache,
+	limiter authlimit.RateLimiter,
+	callLogs callLogsWriter,
+	timeout time.Duration,
+) *Proxy {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	return &Proxy{
+		auth:       auth,
+		servers:    servers,
+		limiter:    limiter,
+		callLogs:   callLogs,
+		httpClient: &http.Client{Timeout: timeout},
+	}
+}
+
+func (p *Proxy) recordLog(r *http.Request, entry domain.CallLog, start time.Time) {
+	if p.callLogs == nil {
+		return
+	}
+	entry.DurationMs = time.Since(start).Milliseconds()
+
+	logCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+	defer cancel()
+
+	if err := p.callLogs.Create(logCtx, &entry); err != nil {
+		slog.Warn("failed to record call log", "err", err, "method", entry.Method, "status", entry.Status)
+	}
+}
+
+func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	var logEntry domain.CallLog
+	logEntry.Status = "error"
+
+	apiKey, err := p.auth.AuthenticateBearer(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		logEntry.ErrorMessage = "invalid or missing api key"
+		p.recordLog(r, logEntry, start)
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error": "invalid or missing api key",
+		})
+		return
+	}
+
+	uid := apiKey.UserID
+	kid := apiKey.ID
+	logEntry.UserID = &uid
+	logEntry.APIKeyID = &kid
+
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	if err != nil {
+		logEntry.ErrorMessage = "failed to read request body"
+		p.recordLog(r, logEntry, start)
+
+		authlimit.WriteJSONRPCError(w, nil, -32700, "failed to read request body", nil)
+		return
+	}
+
+	var req rpcRequest
+	if err := json.Unmarshal(rawBody, &req); err != nil {
+		logEntry.ErrorMessage = "parse error"
+		p.recordLog(r, logEntry, start)
+
+		authlimit.WriteJSONRPCError(w, nil, -32700, "parse error", nil)
+		return
+	}
+
+	logEntry.Method = strings.TrimSpace(req.Method)
+
+	if logEntry.Method == "" || (req.JSONRPC != "" && req.JSONRPC != "2.0") {
+		logEntry.ErrorMessage = "invalid request"
+		p.recordLog(r, logEntry, start)
+
+		authlimit.WriteJSONRPCError(w, req.ID, -32600, "invalid request", nil)
+		return
+	}
+
+	if p.limiter != nil {
+		limit := apiKey.RateLimitPerMin
+		if limit <= 0 {
+			limit = 60
+		}
+		decision, err := p.limiter.Allow(r.Context(), fmt.Sprintf("key:%d", apiKey.ID), limit)
+		if err != nil {
+			logEntry.ErrorMessage = "rate limiter error"
+			p.recordLog(r, logEntry, start)
+
+			authlimit.WriteJSONRPCError(w, req.ID, -32603, "rate limiter error", nil)
+			return
+		}
+		if !decision.Allowed {
+			logEntry.Status = "rate_limited"
+			logEntry.ErrorMessage = "rate limit exceeded"
+			p.recordLog(r, logEntry, start)
+
+			authlimit.WriteRateLimitError(w, req.ID, decision)
+			return
+		}
+	}
+
+	list, err := p.servers.ListServers(r.Context(), apiKey.UserID)
+	if err != nil {
+		logEntry.ErrorMessage = "failed to load mcp servers"
+		p.recordLog(r, logEntry, start)
+
+		authlimit.WriteJSONRPCError(w, req.ID, -32603, "failed to load mcp servers", nil)
+		return
+	}
+
+	targetSrv, okTarget := pickDefaultServer(list)
+	target := targetSrv.Endpoint
+
+	if req.Method == "tools/call" {
+		var tp callToolParams
+		if len(req.Params) == 0 || json.Unmarshal(req.Params, &tp) != nil || strings.TrimSpace(tp.Name) == "" {
+			logEntry.ErrorMessage = "invalid params: tool name is required"
+			p.recordLog(r, logEntry, start)
+
+			authlimit.WriteJSONRPCError(w, req.ID, -32602, "invalid params: tool name is required", nil)
+			return
+		}
+
+		toolName := strings.TrimSpace(tp.Name)
+		logEntry.ToolName = toolName
+
+		route, err := p.resolveToolRoute(r.Context(), apiKey.UserID, list, strings.TrimSpace(tp.Name))
+		if err != nil {
+			logEntry.ErrorMessage = "unknown tool"
+			p.recordLog(r, logEntry, start)
+
+			authlimit.WriteJSONRPCError(w, req.ID, -32601, "unknown tool", nil)
+			return
+		}
+
+		logEntry.ServerName = route.ServerName
+		if srvID, ok := findServerID(list, route.ServerName); ok {
+			logEntry.ServerID = &srvID
+		}
+		target = route.Endpoint
+	} else if okTarget {
+		sid := targetSrv.ID
+		logEntry.ServerID = &sid
+		logEntry.ServerName = targetSrv.Name
+	}
+
+	if strings.TrimSpace(target) == "" {
+		logEntry.ErrorMessage = "no active mcp server endpoint configured"
+		p.recordLog(r, logEntry, start)
+
+		authlimit.WriteJSONRPCError(w, req.ID, -32601, "no active mcp server endpoint configured", nil)
+		return
+	}
+
+	upstreamResp, err := p.forward(r.Context(), target, rawBody)
+	if err != nil {
+		if isTimeoutError(err) {
+			logEntry.ErrorMessage = "upstream mcp server timeout"
+			p.recordLog(r, logEntry, start)
+
+			authlimit.WriteJSONRPCError(w, req.ID, -32603, "upstream mcp server timeout", nil)
+			return
+		}
+		logEntry.ErrorMessage = "failed to reach upstream mcp server"
+		p.recordLog(r, logEntry, start)
+
+		authlimit.WriteJSONRPCError(w, req.ID, -32603, "failed to reach upstream mcp server", nil)
+		return
+	}
+
+	logEntry.Status = "ok"
+	p.recordLog(r, logEntry, start)
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(upstreamResp)
+}
+
+func (p *Proxy) resolveToolRoute(
+	ctx context.Context,
+	userID int64,
+	servers []domain.MCPServer,
+	toolName string,
+) (cache.ToolRoute, error) {
+	if p.cache != nil {
+		if routes, ok := p.cache.GetUserTools(userID); ok {
+			for _, rt := range routes {
+				if rt.ToolName == toolName {
+					return rt, nil
+				}
+			}
+			return cache.ToolRoute{}, fmt.Errorf("tool %q not found in cached user tools", toolName)
+		}
+	}
+
+	var discovered []cache.ToolRoute
+	for _, srv := range servers {
+		ep := strings.TrimSpace(srv.Endpoint)
+		if ep == "" {
+			continue
+		}
+
+		tools, err := p.fetchServerTools(ctx, ep)
+		if err != nil {
+			continue
+		}
+
+		for _, tName := range tools {
+			rt := cache.ToolRoute{
+				ServerName: srv.Name,
+				ToolName:   tName,
+				Endpoint:   ep,
+			}
+			discovered = append(discovered, rt)
+			if p.cache != nil {
+				p.cache.SetRoute(userID, srv.Name, tName, ep)
+			}
+		}
+	}
+	if p.cache != nil {
+		p.cache.SetUserTools(userID, discovered)
+	}
+
+	for _, rt := range discovered {
+		if rt.ToolName == toolName {
+			return rt, nil
+		}
+	}
+
+	return cache.ToolRoute{}, fmt.Errorf("tool %q not found", toolName)
+}
+
+func (p *Proxy) fetchServerTools(ctx context.Context, endpoint string) ([]string, error) {
+	payload, err := json.Marshal(rpcRequest{
+		JSONRPC: "2.0",
+		ID:      1,
+		Method:  "tools/list",
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	fetchCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	rawResp, err := p.forward(fetchCtx, endpoint, payload)
+	if err != nil {
+		return nil, err
+	}
+
+	var parsed toolsListResponse
+	if err := json.Unmarshal(rawResp, &parsed); err != nil {
+		return nil, err
+	}
+
+	names := make([]string, 0, len(parsed.Result.Tools))
+	for _, t := range parsed.Result.Tools {
+		if strings.TrimSpace(t.Name) != "" {
+			names = append(names, strings.TrimSpace(t.Name))
+		}
+	}
+	return names, nil
+}
+
+func discoveredOrTrimmed(name string) (string, bool) {
+	trimmed := strings.TrimSpace(name)
+	return trimmed, trimmed != ""
+}
+
+func findServerID(servers []domain.MCPServer, name string) (int64, bool) {
+	for _, s := range servers {
+		if s.Name == name {
+			return s.ID, true
+		}
+	}
+	return 0, false
+}
+
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func pickDefaultServer(servers []domain.MCPServer) (domain.MCPServer, bool) {
+	for _, s := range servers {
+		if strings.TrimSpace(s.Endpoint) != "" {
+			return s, true
+		}
+	}
+	return domain.MCPServer{}, false
+}
+
+func (p *Proxy) forward(ctx context.Context, endpoint string, body []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		return nil, fmt.Errorf("upstream returned status %d", resp.StatusCode)
+	}
+	return respBody, nil
+}
+
+==> ./internal/handlers/api_keys.go <==
+package http
+
+import (
+	"context"
+	"encoding/json/v2"
+	"net/http"
+	"sprint1/domain"
+	"sprint1/internal/authlimit"
+	"strings"
+	"time"
+)
+
+type apiKeysIssuer interface {
+	IssueKey(ctx context.Context, userID int64, label string, rateLimit int, expiresAt *time.Time) (*domain.APIKey, string, error)
+}
+
+type KeysHandler struct {
+	issuer apiKeysIssuer
+}
+
+func NewKeysHandler(issuer apiKeysIssuer) *KeysHandler {
+	return &KeysHandler{issuer: issuer}
+}
+
+type createKeyReq struct {
+	Label           string     `json:"label"`
+	RateLimitPerMin int        `json:"rate_limit_per_min"`
+	ExpiresAt       *time.Time `json:"expires_at"`
+}
+
+type createKeyResp struct {
+	ID              int64      `json:"id"`
+	UserID          int64      `json:"user_id"`
+	KeyPrefix       string     `json:"key_prefix"`
+	Label           string     `json:"label"`
+	RateLimitPerMin int        `json:"rate_limit_per_min"`
+	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
+	Token           string     `json:"token"`
+}
+
+func (h *KeysHandler) Create(w http.ResponseWriter, r *http.Request) {
+	key, ok := authlimit.APIKeyFromContext(r.Context())
+	if !ok || key.UserID <= 0 {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req createKeyReq
+	if err := json.UnmarshalRead(r.Body, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if strings.TrimSpace(req.Label) == "" {
+		writeErr(w, http.StatusBadRequest, "label is required")
+		return
+	}
+	if req.RateLimitPerMin < 0 {
+		writeErr(w, http.StatusBadRequest, "rate_limit_per_min must be greater than or equal to 0")
+		return
+	}
+	if req.ExpiresAt != nil && !req.ExpiresAt.After(time.Now()) {
+		writeErr(w, http.StatusBadRequest, "expires_at must be in the future")
+		return
+	}
+
+	created, rawToken, err := h.issuer.IssueKey(
+		r.Context(),
+		key.UserID,
+		req.Label,
+		req.RateLimitPerMin,
+		req.ExpiresAt,
+	)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to issue api key")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.MarshalWrite(w, createKeyResp{
+		ID:              created.ID,
+		UserID:          created.UserID,
+		KeyPrefix:       created.KeyPrefix,
+		Label:           created.Label,
+		RateLimitPerMin: created.RateLimitPerMin,
+		ExpiresAt:       created.ExpiresAt,
+		Token:           rawToken,
+	})
+}
+
+==> ./internal/handlers/call_logs.go <==
+
+package http
+
+import (
+	"context"
+	"encoding/json/v2"
+	"net/http"
+	"strconv"
+	"time"
+
+	"sprint1/domain"
+	"sprint1/internal/authlimit"
+)
+
+type callLogsRepository interface {
+	ListRecent(
+		ctx context.Context,
+		userID int64,
+		limit int,
+	) ([]domain.CallLog, error)
+}
+
+type CallLogsHandler struct {
+	repo callLogsRepository
+}
+
+func NewCallLogsHandler(
+	repo callLogsRepository,
+) *CallLogsHandler {
+	return &CallLogsHandler{
+		repo: repo,
+	}
+}
+type callLogDTO struct {
+	ID           int64      `json:"id"`
+	UserID       *int64     `json:"user_id"`
+	APIKeyID     *int64     `json:"api_key_id"`
+	ServerID     *int64     `json:"server_id"`
+	ServerName   string     `json:"server_name"`
+	ToolName     string     `json:"tool_name"`
+	Method       string     `json:"method"`
+	Status       string     `json:"status"`
+	ErrorMessage string     `json:"error_message"`
+	DurationMs   int64      `json:"duration_ms"`
+	CreatedAt    time.Time  `json:"created_at"`
+}
+
+func (h *CallLogsHandler) List(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	// получили ключ
+	key, ok := authlimit.APIKeyFromContext(r.Context())
+	if !ok || key.UserID <= 0 {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	limit := 20 // лимит по умолчанию
+
+	rawLimit := r.URL.Query().Get("limit")
+
+	if rawLimit != "" {
+		parsedLimit, err := strconv.Atoi(rawLimit)
+		if err != nil || parsedLimit <= 0 {
+			writeErr(w, http.StatusBadRequest, "invalid limit")
+			return
+		}
+
+		limit = parsedLimit // перезаписываем лимит,если его все таки передали
+	}
+
+	if limit > 100 {
+		limit = 100 // макс лимит
+	}
+
+	logs, err := h.repo.ListRecent(
+		r.Context(),
+		key.UserID,
+		limit,
+	)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to get logs")
+		return
+	}
+
+	items := make([]callLogDTO, 0, len(logs))
+
+	for _, l := range logs {
+		items = append(items, callLogDTO{
+			ID:           l.ID,
+			UserID:       l.UserID,
+			APIKeyID:     l.APIKeyID,
+			ServerID:     l.ServerID,
+			ServerName:   l.ServerName,
+			ToolName:     l.ToolName,
+			Method:       l.Method,
+			Status:       l.Status,
+			ErrorMessage: l.ErrorMessage,
+			DurationMs:   l.DurationMs,
+			CreatedAt:    l.CreatedAt,
+		})
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+
+	_ = json.MarshalWrite(w, map[string]any{
+		"logs": items, // возвравт логов
+	})
+}
+
+==> ./internal/handlers/auth.go <==
+package http
+
+import (
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"net/http"
+	"sprint1/domain"
+	"sprint1/internal/services"
+	"strings"
+	"time"
+)
+
+type registrar interface {
+	Register(
+		ctx context.Context,
+		name string,
+		keyLabel string,
+		rateLimitPerMin int,
+		expiresAt *time.Time,
+	) (*services.RegisterResult, error)
+}
+
+type AuthHandler struct {
+	registrar registrar
+}
+
+func NewAuthHandler(registrar registrar) *AuthHandler {
+	return &AuthHandler{registrar: registrar}
+}
+
+type registerReq struct {
+	Name            string     `json:"name"`
+	KeyLabel        string     `json:"key_label"`
+	RateLimitPerMin int        `json:"rate_limit_per_min"`
+	ExpiresAt       *time.Time `json:"expires_at"`
+}
+
+type registerResp struct {
+	UserID    int64      `json:"user_id"`
+	Name      string     `json:"name"`
+	KeyID     int64      `json:"key_id"`
+	KeyPrefix string     `json:"key_prefix"`
+	Token     string     `json:"token"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+}
+
+func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
+	var req registerReq
+	if err := json.UnmarshalRead(r.Body, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	if strings.TrimSpace(req.Name) == "" {
+		writeErr(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	if req.RateLimitPerMin < 0 {
+		writeErr(w, http.StatusBadRequest, "rate_limit_per_min must be greater than or equal to 0")
+		return
+	}
+	if req.ExpiresAt != nil && !req.ExpiresAt.After(time.Now()) {
+		writeErr(w, http.StatusBadRequest, "expires_at must be in the future")
+		return
+	}
+
+	res, err := h.registrar.Register(
+		r.Context(),
+		req.Name,
+		req.KeyLabel,
+		req.RateLimitPerMin,
+		req.ExpiresAt,
+	)
+	if err != nil {
+		if errors.Is(err, domain.ErrInvalidInput) {
+			writeErr(w, http.StatusBadRequest, "invalid registration input")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to register user")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.MarshalWrite(w, registerResp{
+		UserID:    res.User.ID,
+		Name:      res.User.Name,
+		KeyID:     res.APIKey.ID,
+		KeyPrefix: res.APIKey.KeyPrefix,
+		Token:     res.RawToken,
+		ExpiresAt: res.APIKey.ExpiresAt,
+	})
+}
+
+==> ./internal/handlers/mcp_server.go <==
+package http
+
+import (
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"net/http"
+	"net/url"
+	"regexp"
+	"sprint1/domain"
+	"strings"
+	"time"
+	"sprint1/internal/authlimit"
+)
+
+var validServerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{1,62}$`)
+
+type serversService interface {
+	CreateServer(ctx context.Context, srv domain.MCPServer) (*domain.MCPServer, error)
+	ListServers(ctx context.Context, userID int64) ([]domain.MCPServer, error)
+	DeleteServer(ctx context.Context, userID int64, name string) error
+}
+
+type authProvider interface {
+	AuthenticateBearer(ctx context.Context, authHeader string) (*domain.APIKey, error)
+}
+
+type ServersHandler struct {
+	service serversService
+	auth    authProvider
+}
+
+func NewServersHandler(service serversService, auth authProvider) *ServersHandler {
+	return &ServersHandler{service: service, auth: auth}
+}
+
+type createServerReq struct {
+	Name            string            `json:"name"`
+	Image           string            `json:"image"`
+	Endpoint        string            `json:"endpoint"`
+	Env             map[string]string `json:"env"`
+	RateLimitPerMin int               `json:"rate_limit_per_min"`
+}
+
+func validateCreateServerReq(req createServerReq) string {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return "name is required"
+	}
+	if !validServerName.MatchString(name) {
+		return "name must be 2..63 chars and contain only letters, digits, '_' or '-'"
+	}
+
+	image := strings.TrimSpace(req.Image)
+	endpoint := strings.TrimSpace(req.Endpoint)
+	if image == "" && endpoint == "" {
+		return "either image or endpoint must be provided"
+	}
+	if endpoint != "" {
+		parsed, err := url.ParseRequestURI(endpoint)
+		if err != nil || parsed.Host == "" {
+			return "endpoint must be a valid url"
+		}
+	}
+
+	if req.RateLimitPerMin < 0 {
+		return "rate_limit_per_min must be greater than or equal to 0"
+	}
+
+	for k := range req.Env {
+		if strings.TrimSpace(k) == "" {
+			return "env keys must not be empty"
+		}
+	}
+
+	return ""
+}
+
+type serverDTO struct {
+	ID              int64               `json:"id"`
+	UserID          int64               `json:"user_id"`
+	Name            string              `json:"name"`
+	Image           string              `json:"image"`
+	Endpoint        string              `json:"endpoint"`
+	ContainerID     string              `json:"container_id"`
+	Env             map[string]string   `json:"env"`
+	Status          domain.ServerStatus `json:"status"`
+	RateLimitPerMin int                 `json:"rate_limit_per_min"`
+	CreatedAt       time.Time           `json:"created_at"`
+	UpdatedAt       time.Time           `json:"updated_at"`
+}
+
+func toServerDTO(s domain.MCPServer) serverDTO {
+	return serverDTO{
+		ID:              s.ID,
+		UserID:          s.UserID,
+		Name:            s.Name,
+		Image:           s.Image,
+		Endpoint:        s.Endpoint,
+		ContainerID:     s.ContainerID,
+		Env:             s.EnvJSON,
+		Status:          s.Status,
+		RateLimitPerMin: s.RateLimitPerMin,
+		CreatedAt:       s.CreatedAt,
+		UpdatedAt:       s.UpdatedAt,
+	}
+}
+
+func (h *ServersHandler) Create(w http.ResponseWriter, r *http.Request) {
+	key, ok := authlimit.APIKeyFromContext(r.Context())
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	var req createServerReq
+	if err := json.UnmarshalRead(r.Body, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	if msg := validateCreateServerReq(req); msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
+
+	created, err := h.service.CreateServer(r.Context(), domain.MCPServer{
+		UserID:          key.UserID,
+		Name:            req.Name,
+		Image:           req.Image,
+		Endpoint:        req.Endpoint,
+		EnvJSON:         req.Env,
+		RateLimitPerMin: req.RateLimitPerMin,
+	})
+	if err != nil {
+		if errors.Is(err, domain.ErrServerAlreadyExist) {
+			writeErr(w, http.StatusConflict, "server with this name already exists")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.MarshalWrite(w, toServerDTO(*created))
+}
+
+func (h *ServersHandler) List(w http.ResponseWriter, r *http.Request) {
+	key, ok := authlimit.APIKeyFromContext(r.Context())
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	list, err := h.service.ListServers(r.Context(), key.UserID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	items := make([]serverDTO, 0, len(list))
+	for _, s := range list {
+		items = append(items, toServerDTO(s))
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.MarshalWrite(w, map[string]any{"servers": items})
+}
+
+func (h *ServersHandler) Delete(w http.ResponseWriter, r *http.Request) {
+	key, ok := authlimit.APIKeyFromContext(r.Context())
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	name := strings.TrimSpace(r.PathValue("name"))
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "server name is required")
+		return
+	}
+
+	if err := h.service.DeleteServer(r.Context(), key.UserID, name); err != nil {
+		if errors.Is(err, domain.ErrServerNotFound) {
+			writeErr(w, http.StatusNotFound, "server not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func writeErr(w http.ResponseWriter, statusCode int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	_ = json.MarshalWrite(w, map[string]any{
+		"message": msg,
+	})
+}
+
+==> ./internal/authlimit/middleware.go <==
+
+package authlimit
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+
+	"sprint1/domain"
+)
+
+type apiKeyContextKey struct{}
+
+func APIKeyFromContext(ctx context.Context) (domain.APIKey, bool) {
+	key, ok := ctx.Value(apiKeyContextKey{}).(domain.APIKey)
+	return key, ok
+}
+
+func writeUnauthorized(w http.ResponseWriter, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusUnauthorized)
+
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"error": message,
+	})
+}
+
+func AuthMiddleware(
+	authenticate func(context.Context, string) (*domain.APIKey, error),
+) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(
+			w http.ResponseWriter,
+			r *http.Request,
+		) {
+			header := r.Header.Get("Authorization")
+
+			key, err := authenticate(r.Context(), header)
+			if err != nil || key == nil || key.UserID <= 0 {
+				writeUnauthorized(w, "invalid or missing api key")
+				return
+			}
+
+			ctx := context.WithValue(
+				r.Context(),
+				apiKeyContextKey{},
+				*key,
+			)
+
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
+==> ./internal/authlimit/rate_limiter.go <==
+package authlimit
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+)
+
+type Decision struct {
+	Allowed    bool
+	Limit      int
+	Remaining  int
+	RetryAfter time.Duration
+}
+
+type RateLimiter interface {
+	Allow(ctx context.Context, keyID string, limit int) (Decision, error)
+}
+
+type windowEntry struct {
+	start time.Time
+	count int
+}
+
+type MemoryLimiter struct {
+	mu      sync.Mutex
+	window  time.Duration
+	entries map[string]*windowEntry
+}
+
+func NewMemoryLimiter(window time.Duration) *MemoryLimiter {
+	if window <= 0 {
+		window = time.Minute
+	}
+	return &MemoryLimiter{
+		window:  window,
+		entries: make(map[string]*windowEntry),
+	}
+}
+
+func (l *MemoryLimiter) Allow(ctx context.Context, keyID string, limit int) (Decision, error) {
+	if err := ctx.Err(); err != nil {
+		return Decision{}, err
+	}
+	if limit <= 0 {
+		return Decision{Allowed: false, Limit: 0, Remaining: 0, RetryAfter: l.window}, nil
+	}
+
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	e, ok := l.entries[keyID]
+	if !ok || now.Sub(e.start) >= l.window {
+		l.entries[keyID] = &windowEntry{start: now, count: 1}
+		return Decision{Allowed: true, Limit: limit, Remaining: limit - 1}, nil
+	}
+
+	if e.count >= limit {
+		rem := l.window - now.Sub(e.start)
+		if rem < 0 {
+			rem = 0
+		}
+		return Decision{Allowed: false, Limit: limit, Remaining: 0, RetryAfter: rem}, nil
+	}
+
+	e.count++
+	return Decision{Allowed: true, Limit: limit, Remaining: limit - e.count}, nil
+}
+
+func WriteJSONRPCError(w http.ResponseWriter, id any, code int, message string, data any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+
+	errObj := map[string]any{
+		"code":    code,
+		"message": message,
+	}
+	if data != nil {
+		errObj["data"] = data
+	}
+
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"error":   errObj,
+	})
+}
+
+func WriteRateLimitError(w http.ResponseWriter, id any, d Decision) {
+	retrySec := max(1, int(d.RetryAfter.Seconds()+0.999))
+	w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+	WriteJSONRPCError(w, id, -32029, "Rate limit exceeded", map[string]any{
+		"limit":       d.Limit,
+		"retry_after": retrySec,
+	})
+}
+==> ./internal/services/api_keys.go <==
+package services
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"sprint1/domain"
+	"strings"
+	"time"
+)
+
+const apiKeyPrefix = "mcp_live_"
+
+type apiKeysRepository interface {
+	Create(ctx context.Context, key *domain.APIKey) (*domain.APIKey, error)
+	FindByKeyHash(ctx context.Context, keyHash string) (*domain.APIKey, error)
+}
+
+type apiKeysCache interface {
+	GetAPIKey(hash string) (domain.APIKey, bool)
+	SetAPIKey(hash string, k domain.APIKey)
+	DeleteAPIKey(hash string)
+}
+
+type APIKeysService struct {
+	repo  apiKeysRepository
+	cache apiKeysCache
+}
+
+func NewAPIKeysService(repo apiKeysRepository, cache apiKeysCache) *APIKeysService {
+	return &APIKeysService{repo: repo, cache: cache}
+}
+
+func HashToken(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *APIKeysService) IssueKey(ctx context.Context, userID int64, label string, rateLimit int, expiresAt *time.Time) (*domain.APIKey, string, error) {
+	if userID <= 0 {
+		return nil, "", errors.New("invalid user id")
+	}
+	if rateLimit <= 0 {
+		rateLimit = 60
+	}
+
+	rawBytes := make([]byte, 24)
+	if _, err := rand.Read(rawBytes); err != nil {
+		return nil, "", fmt.Errorf("failed to generate key bytes: %w", err)
+	}
+
+	rawToken := apiKeyPrefix + hex.EncodeToString(rawBytes)
+	hash := HashToken(rawToken)
+	prefix := rawToken[:16]
+
+	created, err := s.repo.Create(ctx, &domain.APIKey{
+		UserID:          userID,
+		KeyHash:         hash,
+		KeyPrefix:       prefix,
+		Label:           strings.TrimSpace(label),
+		RateLimitPerMin: rateLimit,
+		IsActive:        true,
+		ExpiresAt:       expiresAt,
+	})
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to issue api key: %w", err)
+	}
+
+	if s.cache != nil {
+		s.cache.SetAPIKey(hash, *created)
+	}
+
+	return created, rawToken, nil
+}
+
+func (s *APIKeysService) FindByKeyHash(ctx context.Context, keyHash string) (*domain.APIKey, error) {
+	if keyHash == "" {
+		return nil, fmt.Errorf("failed to find api key: %w", domain.ErrUnauthorized)
+	}
+
+	now := time.Now()
+
+	if s.cache != nil {
+		if cached, ok := s.cache.GetAPIKey(keyHash); ok {
+			if !cached.IsValid(now) {
+				s.cache.DeleteAPIKey(keyHash)
+				return nil, fmt.Errorf("failed to validate api key: %w", domain.ErrAPIKeyInactive)
+			}
+			return &cached, nil
+		}
+	}
+
+	key, err := s.repo.FindByKeyHash(ctx, keyHash)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find api key: %w", err)
+	}
+
+	if !key.IsValid(now) {
+		return nil, fmt.Errorf("failed to validate api key: %w", domain.ErrAPIKeyInactive)
+	}
+
+	if s.cache != nil {
+		s.cache.SetAPIKey(keyHash, *key)
+	}
+
+	return key, nil
+}
+
+func (s *APIKeysService) AuthenticateBearer(ctx context.Context, authHeader string) (*domain.APIKey, error) {
+	rawToken, ok := strings.CutPrefix(strings.TrimSpace(authHeader), "Bearer ")
+	if !ok || strings.TrimSpace(rawToken) == "" {
+		return nil, fmt.Errorf("missing bearer token: %w", domain.ErrUnauthorized)
+	}
+
+	key, err := s.FindByKeyHash(ctx, HashToken(strings.TrimSpace(rawToken)))
+	if err != nil {
+		return nil, fmt.Errorf("invalid bearer token: %w", domain.ErrUnauthorized)
+	}
+
+	return key, nil
+}
+
+==> ./internal/services/users.go <==
+package services
+
+import (
+	"context"
+
+	"sprint1/domain"
+)
+
+type usersRepo interface {
+	Create(ctx context.Context, name string) (*domain.User, error)
+	GetByID(ctx context.Context, id int64) (*domain.User, error)
+	GetByUsername(ctx context.Context, username string) (*domain.User, error)
+}
+
+type UserService struct {
+	repo usersRepo
+}
+
+func NewUserRepo(repo usersRepo) *UserService {
+	return &UserService{repo: repo}
+}
+
+func (r *UserService) Create(ctx context.Context, name string) (*domain.User, error) {
+	return r.repo.Create(ctx, name)
+}
+
+func (r *UserService) GetByID(ctx context.Context, id int64) (*domain.User, error) {
+	return r.repo.GetByID(ctx, id)
+}
+
+func (r *UserService) GetByUsername(ctx context.Context, name string) (*domain.User, error) {
+	return r.repo.GetByUsername(ctx, name)
+}
+
+==> ./internal/services/auth.go <==
+package services
+
+import (
+	"context"
+	"fmt"
+	"sprint1/domain"
+	"strings"
+	"time"
+)
+
+type userCreator interface {
+	Create(ctx context.Context, name string) (*domain.User, error)
+}
+
+type apiKeyIssuer interface {
+	IssueKey(ctx context.Context, userID int64, label string, rateLimit int, expiresAt *time.Time) (*domain.APIKey, string, error)
+}
+
+type AuthService struct {
+	users userCreator
+	keys  apiKeyIssuer
+}
+
+func NewAuthService(users userCreator, keys apiKeyIssuer) *AuthService {
+	return &AuthService{
+		users: users,
+		keys:  keys,
+	}
+}
+
+type RegisterResult struct {
+	User     domain.User
+	APIKey   domain.APIKey
+	RawToken string
+}
+
+func (s *AuthService) Register(
+	ctx context.Context,
+	name string,
+	keyLabel string,
+	rateLimitPerMin int,
+	expiresAt *time.Time,
+) (*RegisterResult, error) {
+	cleanName := strings.TrimSpace(name)
+	if cleanName == "" {
+		return nil, fmt.Errorf("register user: %w", domain.ErrInvalidInput)
+	}
+
+	cleanLabel := strings.TrimSpace(keyLabel)
+	if cleanLabel == "" {
+		cleanLabel = "default"
+	}
+
+	user, err := s.users.Create(ctx, cleanName)
+	if err != nil {
+		return nil, fmt.Errorf("create user: %w", err)
+	}
+
+	createdKey, rawToken, err := s.keys.IssueKey(ctx, user.ID, cleanLabel, rateLimitPerMin, expiresAt)
+	if err != nil {
+		return nil, fmt.Errorf("issue initial api key: %w", err)
+	}
+
+	return &RegisterResult{
+		User:     *user,
+		APIKey:   *createdKey,
+		RawToken: rawToken,
+	}, nil
+}
+
+==> ./internal/services/mcp_server.go <==
+package services
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sprint1/domain"
+	"sprint1/internal/dockerdisp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type mcpServersRepository interface {
+	Create(ctx context.Context, srv *domain.MCPServer) (*domain.MCPServer, error)
+	GetByUserAndName(ctx context.Context, userID int64, name string) (*domain.MCPServer, error)
+	UpdateContainer(ctx context.Context, id int64, containerID string, endpoint string, status domain.ServerStatus) error
+	ListByUserID(ctx context.Context, userID int64) ([]domain.MCPServer, error)
+	DeleteByUserAndName(ctx context.Context, userID int64, name string) error
+}
+
+type serversCache interface {
+	GetUserServers(userID int64) ([]domain.MCPServer, bool)
+	SetUserServers(userID int64, list []domain.MCPServer)
+	InvalidateUser(userID int64)
+	InvalidateServer(userID int64, serverName string)
+}
+
+type containerDispatcher interface {
+	RunContainer(ctx context.Context, req dockerdisp.RunRequest) (dockerdisp.RunResult, error)
+	StopAndRemove(ctx context.Context, containerID string) error
+}
+
+type MCPServersService struct {
+	repo       mcpServersRepository
+	cache      serversCache
+	dispatcher containerDispatcher
+}
+
+func NewMCPServersService(repo mcpServersRepository, cache serversCache, dispatcher containerDispatcher) *MCPServersService {
+	return &MCPServersService{
+		repo:       repo,
+		cache:      cache,
+		dispatcher: dispatcher,
+	}
+}
+
+func (s *MCPServersService) CreateServer(ctx context.Context, srv domain.MCPServer) (*domain.MCPServer, error) {
+	rateLimit := srv.RateLimitPerMin
+	if rateLimit == 0 {
+		rateLimit = 60
+	}
+
+	cleanName := strings.TrimSpace(srv.Name)
+	cleanImage := strings.TrimSpace(srv.Image)
+	cleanEndpoint := strings.TrimSpace(srv.Endpoint)
+
+	envMap := make(map[string]string, len(srv.EnvJSON))
+	for k, v := range srv.EnvJSON {
+		envMap[strings.TrimSpace(k)] = v
+	}
+
+	created, err := s.repo.Create(ctx, &domain.MCPServer{
+		UserID:          srv.UserID,
+		Name:            cleanName,
+		Image:           cleanImage,
+		Endpoint:        cleanEndpoint,
+		EnvJSON:         envMap,
+		Status:          domain.ServerStatusPending,
+		RateLimitPerMin: rateLimit,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create mcp server: %w", err)
+	}
+
+	if cleanImage != "" && s.dispatcher != nil {
+		port := parsePort(envMap["PORT"], 8080)
+		containerName := fmt.Sprintf("mcp-u%d-%s", srv.UserID, cleanName)
+
+		runRes, runErr := s.dispatcher.RunContainer(ctx, dockerdisp.RunRequest{
+			ContainerName: containerName,
+			Image:         cleanImage,
+			Port:          port,
+			Env:           envMap,
+		})
+		if runErr != nil {
+			_ = s.repo.DeleteByUserAndName(ctx, srv.UserID, cleanName)
+			return nil, fmt.Errorf("failed to run container for server %q: %w", cleanName, runErr)
+		}
+
+		endpoint := cleanEndpoint
+		if endpoint == "" {
+			endpoint = strings.TrimRight(runRes.TargetURL, "/") + "/mcp"
+		}
+
+		if updErr := s.repo.UpdateContainer(ctx, created.ID, runRes.ContainerID, endpoint, domain.ServerStatusRunning); updErr != nil {
+			_ = s.dispatcher.StopAndRemove(ctx, runRes.ContainerID)
+			_ = s.repo.DeleteByUserAndName(ctx, srv.UserID, cleanName)
+			return nil, fmt.Errorf("failed to update container info: %w", updErr)
+		}
+
+		created.ContainerID = runRes.ContainerID
+		created.Endpoint = endpoint
+		created.Status = domain.ServerStatusRunning
+		created.UpdatedAt = time.Now()
+	} else if cleanEndpoint != "" {
+		if updErr := s.repo.UpdateContainer(ctx, created.ID, "", cleanEndpoint, domain.ServerStatusRunning); updErr == nil {
+			created.Status = domain.ServerStatusRunning
+			created.UpdatedAt = time.Now()
+		}
+	}
+
+	if s.cache != nil {
+		s.cache.InvalidateUser(srv.UserID)
+	}
+
+	return created, nil
+}
+
+func (s *MCPServersService) ListServers(ctx context.Context, userID int64) ([]domain.MCPServer, error) {
+	if s.cache != nil {
+		if cached, ok := s.cache.GetUserServers(userID); ok {
+			return cached, nil
+		}
+	}
+
+	list, err := s.repo.ListByUserID(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list mcp servers: %w", err)
+	}
+
+	if s.cache != nil {
+		s.cache.SetUserServers(userID, list)
+	}
+
+	return list, nil
+}
+
+func (s *MCPServersService) DeleteServer(ctx context.Context, userID int64, name string) error {
+	cleanName := strings.TrimSpace(name)
+	if cleanName == "" {
+		return errors.New("server name is required")
+	}
+
+	if err := s.repo.DeleteByUserAndName(ctx, userID, cleanName); err != nil {
+		return fmt.Errorf("failed to delete mcp server: %w", err)
+	}
+
+	if s.cache != nil {
+		s.cache.InvalidateServer(userID, cleanName)
+	}
+
+	return nil
+}
+
+func parsePort(raw string, fallback int) int {
+	p, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || p <= 0 || p > 65535 {
+		return fallback
+	}
+	return p
+}
+
+==> ./internal/dockerdisp/dispatcher.go <==
+package dockerdisp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
+)
+
+type Dispatcher struct {
+	cli         *client.Client
+	networkName string
+}
+
+type RunRequest struct {
+	ContainerName string
+	Image         string
+	Port          int
+	Env           map[string]string
+}
+
+type RunResult struct {
+	ContainerID string
+	ContainerIP string
+	TargetURL   string
+}
+
+func New(networkName string) (*Dispatcher, error) {
+	if strings.TrimSpace(networkName) == "" {
+		networkName = "mcp_net"
+	}
+
+	cli, err := client.New(client.FromEnv)
+	if err != nil {
+		return nil, fmt.Errorf("create docker client: %w", err)
+	}
+
+	return &Dispatcher{
+		cli:         cli,
+		networkName: networkName,
+	}, nil
+}
+
+func (d *Dispatcher) Close() error {
+	if d == nil || d.cli == nil {
+		return nil
+	}
+	return d.cli.Close()
+}
+
+func (d *Dispatcher) RunContainer(ctx context.Context, req RunRequest) (RunResult, error) {
+	if strings.TrimSpace(req.ContainerName) == "" {
+		return RunResult{}, errors.New("container name is required")
+	}
+	if strings.TrimSpace(req.Image) == "" {
+		return RunResult{}, errors.New("image is required")
+	}
+	if req.Port <= 0 {
+		req.Port = 8080
+	}
+
+	envSlice := make([]string, 0, len(req.Env))
+	for k, v := range req.Env {
+		if strings.TrimSpace(k) == "" {
+			continue
+		}
+		envSlice = append(envSlice, fmt.Sprintf("%s=%s", k, v))
+	}
+
+	cfg := &container.Config{
+		Image: req.Image,
+		Env:   envSlice,
+	}
+
+	hostCfg := &container.HostConfig{
+		Resources: container.Resources{
+			Memory:   256 * 1024 * 1024,
+			NanoCPUs: 500_000_000,
+		},
+	}
+
+	netCfg := &network.NetworkingConfig{
+		EndpointsConfig: map[string]*network.EndpointSettings{
+			d.networkName: {},
+		},
+	}
+
+	created, err := d.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config:           cfg,
+		HostConfig:       hostCfg,
+		NetworkingConfig: netCfg,
+		Name:             req.ContainerName,
+	})
+	if err != nil {
+		return RunResult{}, fmt.Errorf("create container %q: %w", req.ContainerName, err)
+	}
+
+	if _, err := d.cli.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
+		_, _ = d.cli.ContainerRemove(ctx, created.ID, client.ContainerRemoveOptions{Force: true})
+		return RunResult{}, fmt.Errorf("start container %q: %w", req.ContainerName, err)
+	}
+
+	inspect, err := d.cli.ContainerInspect(ctx, created.ID, client.ContainerInspectOptions{})
+	if err != nil {
+		return RunResult{}, fmt.Errorf("inspect container %q: %w", created.ID, err)
+	}
+
+	var ipAddr string
+	if inspect.Container.NetworkSettings != nil && inspect.Container.NetworkSettings.Networks != nil {
+		if ep, ok := inspect.Container.NetworkSettings.Networks[d.networkName]; ok {
+			ipAddr = ep.IPAddress.String()
+		}
+	}
+
+	targetURL := fmt.Sprintf("http://%s:%d", req.ContainerName, req.Port)
+
+	return RunResult{
+		ContainerID: created.ID,
+		ContainerIP: ipAddr,
+		TargetURL:   targetURL,
+	}, nil
+}
+
+func (d *Dispatcher) StopAndRemove(ctx context.Context, containerID string) error {
+	if strings.TrimSpace(containerID) == "" {
+		return nil
+	}
+
+	timeout := 5
+	_, err := d.cli.ContainerStop(ctx, containerID, client.ContainerStopOptions{Timeout: &timeout})
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if !strings.Contains(msg, "not found") &&
+			!strings.Contains(msg, "no such container") &&
+			!strings.Contains(msg, "is not running") &&
+			!strings.Contains(msg, "container is not running") {
+			return fmt.Errorf("stop container %s: %w", containerID, err)
+		}
+	}
+
+	if _, err := d.cli.ContainerRemove(ctx, containerID, client.ContainerRemoveOptions{Force: true}); err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "not found") || strings.Contains(msg, "no such container") {
+			return nil
+		}
+		return fmt.Errorf("remove container %s: %w", containerID, err)
+	}
+
+	return nil
+}
+
+==> ./internal/cache/cache.go <==
+package cache
+
+import (
+	"fmt"
+	"sprint1/domain"
+	"strings"
+	"sync"
+	"time"
+)
+
+type ToolRoute struct {
+	ServerName string
+	ToolName   string
+	Endpoint   string
+}
+
+type cacheItem[T any] struct {
+	val       T
+	expiresAt time.Time
+}
+
+type store[K comparable, V any] struct {
+	mu    sync.RWMutex
+	ttl   time.Duration
+	items map[K]cacheItem[V]
+}
+
+func newStore[K comparable, V any](ttl time.Duration) *store[K, V] {
+	return &store[K, V]{
+		ttl:   ttl,
+		items: make(map[K]cacheItem[V]),
+	}
+}
+
+func (s *store[K, V]) get(key K, now time.Time) (V, bool) {
+	var zero V
+	s.mu.RLock()
+	it, ok := s.items[key]
+	s.mu.RUnlock()
+	if !ok {
+		return zero, false
+	}
+	if !now.Before(it.expiresAt) {
+		s.mu.Lock()
+		if cur, exists := s.items[key]; exists && !now.Before(cur.expiresAt) {
+			delete(s.items, key)
+		}
+		s.mu.Unlock()
+		return zero, false
+	}
+	return it.val, true
+}
+
+func (s *store[K, V]) set(key K, val V, now time.Time) {
+	s.mu.Lock()
+	s.items[key] = cacheItem[V]{val: val, expiresAt: now.Add(s.ttl)}
+	s.mu.Unlock()
+}
+
+func (s *store[K, V]) del(key K) {
+	s.mu.Lock()
+	delete(s.items, key)
+	s.mu.Unlock()
+}
+
+type Cache struct {
+	now         func() time.Time
+	apiKeys     *store[string, domain.APIKey]
+	userServers *store[int64, []domain.MCPServer]
+	userTools   *store[int64, []ToolRoute]
+	routes      *store[string, string]
+}
+
+func NewCache(keyTTL, serversTTL, routeTTL time.Duration) *Cache {
+	return &Cache{
+		now:         time.Now,
+		apiKeys:     newStore[string, domain.APIKey](keyTTL),
+		userServers: newStore[int64, []domain.MCPServer](serversTTL),
+		userTools:   newStore[int64, []ToolRoute](serversTTL),
+		routes:      newStore[string, string](routeTTL),
+	}
+}
+
+func (c *Cache) GetAPIKey(hash string) (domain.APIKey, bool) {
+	return c.apiKeys.get(hash, c.now())
+}
+
+func (c *Cache) SetAPIKey(hash string, k domain.APIKey) {
+	c.apiKeys.set(hash, k, c.now())
+}
+
+func (c *Cache) DeleteAPIKey(hash string) {
+	c.apiKeys.del(hash)
+}
+
+func (c *Cache) GetUserServers(userID int64) ([]domain.MCPServer, bool) {
+	list, ok := c.userServers.get(userID, c.now())
+	if !ok {
+		return nil, false
+	}
+	cp := make([]domain.MCPServer, len(list))
+	copy(cp, list)
+	return cp, true
+}
+
+func (c *Cache) SetUserServers(userID int64, list []domain.MCPServer) {
+	cp := make([]domain.MCPServer, len(list))
+	copy(cp, list)
+	c.userServers.set(userID, cp, c.now())
+}
+
+func (c *Cache) GetUserTools(userID int64) ([]ToolRoute, bool) {
+	list, ok := c.userTools.get(userID, c.now())
+	if !ok {
+		return nil, false
+	}
+	cp := make([]ToolRoute, len(list))
+	copy(cp, list)
+	return cp, true
+}
+
+func (c *Cache) SetUserTools(userID int64, list []ToolRoute) {
+	cp := make([]ToolRoute, len(list))
+	copy(cp, list)
+	c.userTools.set(userID, cp, c.now())
+}
+
+func (c *Cache) GetRoute(userID int64, serverName, toolName string) (string, bool) {
+	k := fmt.Sprintf("%d:%s__%s", userID, serverName, toolName)
+	return c.routes.get(k, c.now())
+}
+
+func (c *Cache) SetRoute(userID int64, serverName, toolName, endpoint string) {
+	k := fmt.Sprintf("%d:%s__%s", userID, serverName, toolName)
+	c.routes.set(k, endpoint, c.now())
+}
+
+func (c *Cache) InvalidateUser(userID int64) {
+	c.userServers.del(userID)
+	c.userTools.del(userID)
+
+	prefix := fmt.Sprintf("%d:", userID)
+	c.routes.mu.Lock()
+	for k := range c.routes.items {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.routes.items, k)
+		}
+	}
+	c.routes.mu.Unlock()
+}
+
+func (c *Cache) InvalidateServer(userID int64, serverName string) {
+	c.userServers.del(userID)
+	c.userTools.del(userID)
+
+	prefix := fmt.Sprintf("%d:%s__", userID, serverName)
+	c.routes.mu.Lock()
+	for k := range c.routes.items {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.routes.items, k)
+		}
+	}
+	c.routes.mu.Unlock()
+}
+
+==> ./cmd/demo-agent/main.go <==
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"time"
+
+	"sprint1/internal/dockerdisp"
+)
+
+type rpcReq struct {
+	JSONRPC string `json:"jsonrpc"`
+	ID      int    `json:"id"`
+	Method  string `json:"method"`
+	Params  any    `json:"params,omitempty"`
+}
+
+func main() {
+	platformURL := flag.String("platform-url", "", "Optional go-platform base URL, e.g. http://localhost:8080")
+	apiKey := flag.String("api-key", "", "API key for go-platform")
+	image := flag.String("image", "mcp-notes:latest", "MCP image for dockerdisp check")
+	containerName := flag.String("container-name", "mcp-notes-e2e", "Ephemeral container name")
+	networkName := flag.String("network", "mcp_net", "Docker network name")
+	port := flag.Int("port", 8082, "Container internal port")
+	notesTag := flag.String("notes-tag", "e2e-demo", "NOTES_TAG env var")
+	stopID := flag.String("stop-id", "", "Stop and remove existing container ID twice (idempotency check)")
+	flag.Parse()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	if *stopID != "" {
+		disp, err := dockerdisp.New(*networkName)
+		if err != nil {
+			log.Fatalf("init dockerdisp: %v", err)
+		}
+		defer disp.Close()
+
+		if err := disp.StopAndRemove(ctx, *stopID); err != nil {
+			log.Fatalf("first StopAndRemove: %v", err)
+		}
+		fmt.Println("[1] First StopAndRemove ok")
+
+		if err := disp.StopAndRemove(ctx, *stopID); err != nil {
+			log.Fatalf("second StopAndRemove: %v", err)
+		}
+		fmt.Println("[2] Second StopAndRemove ok (idempotent)")
+		return
+	}
+
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+
+	if *platformURL == "" {
+		runStandaloneDemo(ctx, httpClient, *networkName, *containerName, *image, *port, *notesTag)
+		return
+	}
+
+	runPlatformDemo(ctx, httpClient, *platformURL, *apiKey, *networkName, *containerName, *image, *port, *notesTag)
+}
+
+func runStandaloneDemo(ctx context.Context, hc *http.Client, netName, cname, img string, port int, tag string) {
+	disp, err := dockerdisp.New(netName)
+	if err != nil {
+		log.Fatalf("init dockerdisp: %v", err)
+	}
+	defer disp.Close()
+
+	res, err := disp.RunContainer(ctx, dockerdisp.RunRequest{
+		ContainerName: cname,
+		Image:         img,
+		Port:          port,
+		Env: map[string]string{
+			"PORT":      fmt.Sprintf("%d", port),
+			"NOTES_TAG": tag,
+		},
+	})
+	if err != nil {
+		log.Fatalf("run container: %v", err)
+	}
+	defer func() {
+		if err := disp.StopAndRemove(ctx, res.ContainerID); err != nil {
+			log.Printf("cleanup warning: %v", err)
+		}
+	}()
+
+	fmt.Printf("[1] Container started: id=%s ip=%s internal_url=%s\n", res.ContainerID[:12], res.ContainerIP, res.TargetURL)
+
+	// Проверка, что внутри сети контейнер отвечает по внутреннему адресу (если запущено из контейнера в mcp_net)
+	// или локально, если порт проброшен
+	baseURL := fmt.Sprintf("http://localhost:%d/mcp", port)
+	time.Sleep(1 * time.Second)
+
+	callRPC(hc, baseURL, rpcReq{JSONRPC: "2.0", ID: 1, Method: "initialize"}, "[2] initialize")
+	callRPC(hc, baseURL, rpcReq{JSONRPC: "2.0", ID: 2, Method: "tools/list"}, "[3] tools/list")
+	callRPC(hc, baseURL, rpcReq{
+		JSONRPC: "2.0",
+		ID:      3,
+		Method:  "tools/call",
+		Params: map[string]any{
+			"name":      "put_note",
+			"arguments": map[string]any{"key": "demo", "text": "hello from e2e agent"},
+		},
+	}, "[4] tools/call put_note")
+	callRPC(hc, baseURL, rpcReq{
+		JSONRPC: "2.0",
+		ID:      4,
+		Method:  "tools/call",
+		Params: map[string]any{
+			"name":      "get_note",
+			"arguments": map[string]any{"key": "demo"},
+		},
+	}, "[5] tools/call get_note")
+
+	// Негативный сценарий: вызов несуществующего инструмента
+	callRPC(hc, baseURL, rpcReq{
+		JSONRPC: "2.0",
+		ID:      5,
+		Method:  "tools/call",
+		Params: map[string]any{
+			"name":      "non_existent_tool",
+			"arguments": map[string]any{},
+		},
+	}, "[6] negative check (unknown tool)")
+
+	if err := disp.StopAndRemove(ctx, res.ContainerID); err != nil {
+		log.Fatalf("stop and remove: %v", err)
+	}
+	fmt.Println("[7] Container stopped and removed.")
+}
+
+func runPlatformDemo(ctx context.Context, hc *http.Client, baseURL, apiKey, netName, cname, img string, port int, tag string) {
+	_ = ctx
+	_ = netName
+
+	if apiKey == "" {
+		body, _ := json.Marshal(map[string]any{
+			"name":      "demo-agent",
+			"key_label": "e2e",
+		})
+		resp, err := doJSON(hc, http.MethodPost, baseURL+"/register", "", body)
+		if err != nil {
+			log.Fatalf("register user: %v", err)
+		}
+		var parsed map[string]any
+		_ = json.Unmarshal(resp, &parsed)
+		if k, ok := parsed["token"].(string); ok {
+			apiKey = k
+		} else if k, ok := parsed["api_key"].(string); ok {
+			apiKey = k
+		} else if k, ok := parsed["key"].(string); ok {
+			apiKey = k
+		}
+		fmt.Printf("[1] Register response: %s\n", string(resp))
+	}
+
+	regPayload, _ := json.Marshal(map[string]any{
+		"name":  cname,
+		"image": img,
+		"port":  port,
+		"env": map[string]string{
+			"PORT":      fmt.Sprintf("%d", port),
+			"NOTES_TAG": tag,
+		},
+	})
+	regResp, err := doJSON(hc, http.MethodPost, baseURL+"/servers", apiKey, regPayload)
+	if err != nil {
+		log.Fatalf("register server: %v", err)
+	}
+	fmt.Printf("[2] Created server: %s\n", string(regResp))
+
+	mcpEndpoint := baseURL + "/mcp"
+	callRPCWithKey(hc, mcpEndpoint, apiKey, rpcReq{JSONRPC: "2.0", ID: 1, Method: "initialize"}, "[3] initialize")
+	callRPCWithKey(hc, mcpEndpoint, apiKey, rpcReq{JSONRPC: "2.0", ID: 2, Method: "tools/list"}, "[4] tools/list")
+	callRPCWithKey(hc, mcpEndpoint, apiKey, rpcReq{
+		JSONRPC: "2.0",
+		ID:      3,
+		Method:  "tools/call",
+		Params: map[string]any{
+			"name":      "add_numbers",
+			"arguments": map[string]any{"a": 7, "b": 8},
+		},
+	}, "[5] tools/call add_numbers")
+	callRPCWithKey(hc, mcpEndpoint, apiKey, rpcReq{
+		JSONRPC: "2.0",
+		ID:      4,
+		Method:  "tools/call",
+		Params: map[string]any{
+			"name":      "put_note",
+			"arguments": map[string]any{"key": "k1", "text": "v1"},
+		},
+	}, "[6] tools/call put_note")
+	callRPCWithKey(hc, mcpEndpoint, apiKey, rpcReq{
+		JSONRPC: "2.0",
+		ID:      5,
+		Method:  "tools/call",
+		Params: map[string]any{
+			"name":      "get_note",
+			"arguments": map[string]any{"key": "k1"},
+		},
+	}, "[7] tools/call get_note")
+	callRPCWithKey(hc, mcpEndpoint, apiKey, rpcReq{
+		JSONRPC: "2.0",
+		ID:      6,
+		Method:  "tools/call",
+		Params: map[string]any{
+			"name":      "unknown_tool",
+			"arguments": map[string]any{},
+		},
+	}, "[8] negative check (unknown tool)")
+
+	delResp, err := doJSON(hc, http.MethodDelete, baseURL+"/servers/"+cname, apiKey, nil)
+	if err != nil {
+		log.Fatalf("delete server: %v", err)
+	}
+	fmt.Printf("[9] DELETE /servers/%s: %s\n", cname, string(delResp))
+}
+
+func callRPC(hc *http.Client, url string, payload rpcReq, label string) {
+	callRPCWithKey(hc, url, "", payload, label)
+}
+
+func callRPCWithKey(hc *http.Client, url, apiKey string, payload rpcReq, label string) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		log.Fatalf("%s marshal: %v", label, err)
+	}
+	resp, err := doJSON(hc, http.MethodPost, url, apiKey, raw)
+	if err != nil {
+		log.Fatalf("%s request failed: %v", label, err)
+	}
+	fmt.Printf("%s -> %s\n", label, string(resp))
+}
+
+func doJSON(hc *http.Client, method, url, apiKey string, body []byte) ([]byte, error) {
+	var r io.Reader
+	if body != nil {
+		r = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, url, r)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		return out, fmt.Errorf("status %d: %s", resp.StatusCode, string(out))
+	}
+	return out, nil
+}
+
+==> ./cmd/platform/main.go <==
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"sprint1/internal/authlimit"
+	"sprint1/internal/cache"
+	"sprint1/internal/dockerdisp"
+	handlers "sprint1/internal/handlers"
+	"sprint1/internal/mcpproxy"
+	"sprint1/internal/repositories"
+	"sprint1/internal/services"
+	postgres "sprint1/internal/storage"
+)
+
+const (
+	connTimeout     = 5 * time.Second
+	minIdleConns    = int32(2)
+	maxConns        = int32(20)
+	maxConnLifetime = 30 * time.Minute
+	maxConnIdleTime = 5 * time.Minute
+	keyCacheTTL     = 2 * time.Minute
+	serversCacheTTL = 30 * time.Second
+	routeCacheTTL   = 30 * time.Second
+	shutdownTimeout = 10 * time.Second
+)
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+	slog.SetDefault(logger)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	dsn := os.Getenv("DATABASE_URL")
+
+	pool, err := postgres.NewClient(&postgres.Config{
+		ConnTimeout:     connTimeout,
+		DBPath:          dsn,
+		MinIdleConns:    minIdleConns,
+		MaxConns:        maxConns,
+		MaxConnLifetime: maxConnLifetime,
+		MaxConnIdleTime: maxConnIdleTime,
+	})
+	if err != nil {
+		logger.Error("failed to initialize postgres pool", "err", err)
+		os.Exit(1)
+	}
+	defer pool.Close()
+
+	dockerDisp, err := dockerdisp.New(os.Getenv("MCP_NETWORK"))
+	if err != nil {
+		logger.Error("failed to initialize docker dispatcher", "err", err)
+		os.Exit(1)
+	}
+	defer dockerDisp.Close()
+
+	memCache := cache.NewCache(keyCacheTTL, serversCacheTTL, routeCacheTTL)
+
+	// Repositories
+	usersRepo := repositories.NewUserRepo(pool)
+	apiKeysRepo := repositories.NewAPIKeysRepository(pool)
+	serversRepo := repositories.NewMCPServersRepository(pool)
+	callLogRepo := repositories.NewCallLogRepo(pool)
+
+	// Services
+	usersSvc := services.NewUserRepo(usersRepo)
+	apiKeysSvc := services.NewAPIKeysService(apiKeysRepo, memCache)
+	serversSvc := services.NewMCPServersService(serversRepo, memCache, dockerDisp)
+	authSvc := services.NewAuthService(usersSvc, apiKeysSvc)
+
+	// HTTP routing
+	authHandler := handlers.NewAuthHandler(authSvc)
+	keysHandler := handlers.NewKeysHandler(apiKeysSvc)
+	serversHandler := handlers.NewServersHandler(serversSvc, apiKeysSvc)
+	authMiddleware := authlimit.AuthMiddleware(
+    apiKeysSvc.AuthenticateBearer,
+)
+	limiter := authlimit.NewMemoryLimiter(time.Minute)
+	mcpProxy := mcpproxy.New(apiKeysSvc, serversSvc, memCache, limiter, callLogRepo, 5*time.Second)
+	callLogsHandler := handlers.NewCallLogsHandler(callLogRepo)
+
+mux := http.NewServeMux()
+
+mux.HandleFunc("POST /register", authHandler.Register)
+
+mux.Handle(
+    "POST /keys",
+    authMiddleware(http.HandlerFunc(keysHandler.Create)),
+)
+
+mux.Handle(
+    "POST /servers",
+    authMiddleware(http.HandlerFunc(serversHandler.Create)),
+)
+
+mux.Handle(
+    "GET /servers",
+    authMiddleware(http.HandlerFunc(serversHandler.List)),
+)
+
+mux.Handle(
+    "DELETE /servers/{name}",
+    authMiddleware(http.HandlerFunc(serversHandler.Delete)),
+)
+
+mux.Handle(
+    "GET /logs",
+    authMiddleware(http.HandlerFunc(callLogsHandler.List)),
+)
+
+mux.Handle("POST /mcp", mcpProxy)
+
+	httpAddr := os.Getenv("PORT")
+	if httpAddr == "" {
+		httpAddr = "8080"
+	}
+	if !strings.HasPrefix(httpAddr, ":") {
+		httpAddr = ":" + httpAddr
+	}
+	srv := &http.Server{
+		Addr:              httpAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	serverErrCh := make(chan error, 1)
+	go func() {
+		logger.Info("http server starting", "addr", httpAddr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErrCh <- err
+		}
+		close(serverErrCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		logger.Info("shutdown signal received")
+	case err := <-serverErrCh:
+		if err != nil {
+			logger.Error("http server failed", "err", err)
+			os.Exit(1)
+		}
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("graceful shutdown failed, forcing close", "err", err)
+		if closeErr := srv.Close(); closeErr != nil {
+			logger.Error("server close error", "err", closeErr)
+		}
+		os.Exit(1)
+	}
+
+	logger.Info("server stopped cleanly")
+}
+
+==> ./examples/sysinfo/main.go <==
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"time"
+)
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      any             `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type rpcResponse struct {
+	JSONRPC string    `json:"jsonrpc"`
+	ID      any       `json:"id,omitempty"`
+	Result  any       `json:"result,omitempty"`
+	Error   *rpcError `json:"error,omitempty"`
+}
+
+type callToolParams struct {
+	Name      string         `json:"name"`
+	Arguments map[string]any `json:"arguments,omitempty"`
+}
+
+func main() {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8081"
+	}
+	mcpPath := os.Getenv("MCP_PATH")
+	if mcpPath == "" {
+		mcpPath = "/mcp"
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok","service":"sysinfo"}`))
+	})
+
+	mux.HandleFunc(mcpPath, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req rpcRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeRPC(w, rpcResponse{
+				JSONRPC: "2.0",
+				Error:   &rpcError{Code: -32700, Message: "parse error"},
+			})
+			return
+		}
+
+		switch req.Method {
+		case "initialize":
+			writeRPC(w, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result: map[string]any{
+					"protocolVersion": "2024-11-05",
+					"serverInfo": map[string]any{
+						"name":    "sysinfo",
+						"version": "0.1.0",
+					},
+					"capabilities": map[string]any{
+						"tools": map[string]any{},
+					},
+				},
+			})
+
+		case "tools/list":
+			writeRPC(w, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result: map[string]any{
+					"tools": []map[string]any{
+						{
+							"name":        "get_time",
+							"description": "Returns current server time in RFC3339 format",
+							"inputSchema": map[string]any{
+								"type":       "object",
+								"properties": map[string]any{},
+							},
+						},
+						{
+							"name":        "add_numbers",
+							"description": "Adds two numbers a and b",
+							"inputSchema": map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"a": map[string]any{"type": "number"},
+									"b": map[string]any{"type": "number"},
+								},
+								"required": []string{"a", "b"},
+							},
+						},
+					},
+				},
+			})
+
+		case "tools/call":
+			var p callToolParams
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				writeRPC(w, rpcResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error:   &rpcError{Code: -32602, Message: "invalid params"},
+				})
+				return
+			}
+
+			switch p.Name {
+			case "get_time":
+				now := time.Now().UTC().Format(time.RFC3339)
+				writeRPC(w, rpcResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Result: map[string]any{
+						"content": []map[string]any{
+							{"type": "text", "text": now},
+						},
+					},
+				})
+
+			case "add_numbers":
+				a, okA := toFloat64(p.Arguments["a"])
+				b, okB := toFloat64(p.Arguments["b"])
+				if !okA || !okB {
+					writeRPC(w, rpcResponse{
+						JSONRPC: "2.0",
+						ID:      req.ID,
+						Error:   &rpcError{Code: -32602, Message: "a and b must be numbers"},
+					})
+					return
+				}
+				sum := a + b
+				writeRPC(w, rpcResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Result: map[string]any{
+						"content": []map[string]any{
+							{"type": "text", "text": fmt.Sprintf("%v", sum)},
+						},
+					},
+				})
+
+			default:
+				writeRPC(w, rpcResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error:   &rpcError{Code: -32601, Message: "unknown tool"},
+				})
+			}
+
+		default:
+			writeRPC(w, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32601, Message: "method not found"},
+			})
+		}
+	})
+
+	addr := ":" + port
+	log.Printf("sysinfo MCP server listening on %s%s", addr, mcpPath)
+	log.Fatal(http.ListenAndServe(addr, mux))
+}
+
+func toFloat64(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	default:
+		return 0, false
+	}
+}
+
+func writeRPC(w http.ResponseWriter, resp rpcResponse) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+==> ./examples/sysinfo/Dockerfile <==
+FROM golang:1.27-alpine AS builder
+
+WORKDIR /app
+COPY go.mod ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -o /sysinfo .
+
+
+FROM alpine:3.20
+WORKDIR /app
+COPY --from=builder /sysinfo /app/sysinfo
+
+EXPOSE 8081
+CMD ["/app/sysinfo"]
+==> ./examples/mcp-notes/main.go <==
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"sync"
+)
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      any             `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type rpcResponse struct {
+	JSONRPC string    `json:"jsonrpc"`
+	ID      any       `json:"id,omitempty"`
+	Result  any       `json:"result,omitempty"`
+	Error   *rpcError `json:"error,omitempty"`
+}
+
+type callToolParams struct {
+	Name      string         `json:"name"`
+	Arguments map[string]any `json:"arguments,omitempty"`
+}
+
+type noteStore struct {
+	mu    sync.RWMutex
+	tag   string
+	notes map[string]string
+}
+
+func main() {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8082"
+	}
+	mcpPath := os.Getenv("MCP_PATH")
+	if mcpPath == "" {
+		mcpPath = "/mcp"
+	}
+	notesTag := os.Getenv("NOTES_TAG")
+	if notesTag == "" {
+		notesTag = "default"
+	}
+
+	store := &noteStore{
+		tag:   notesTag,
+		notes: make(map[string]string),
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"status":"ok","service":"mcp-notes","notes_tag":%q}`, store.tag)
+	})
+
+	mux.HandleFunc(mcpPath, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req rpcRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeRPC(w, rpcResponse{
+				JSONRPC: "2.0",
+				Error:   &rpcError{Code: -32700, Message: "parse error"},
+			})
+			return
+		}
+
+		switch req.Method {
+		case "initialize":
+			writeRPC(w, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result: map[string]any{
+					"protocolVersion": "2024-11-05",
+					"serverInfo": map[string]any{
+						"name":    "mcp-notes",
+						"version": "0.1.0",
+					},
+					"capabilities": map[string]any{
+						"tools": map[string]any{},
+					},
+				},
+			})
+
+		case "tools/list":
+			writeRPC(w, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result: map[string]any{
+					"tools": []map[string]any{
+						{
+							"name":        "put_note",
+							"description": "Saves a note under a key with NOTES_TAG context",
+							"inputSchema": map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"key":  map[string]any{"type": "string"},
+									"text": map[string]any{"type": "string"},
+								},
+								"required": []string{"key", "text"},
+							},
+						},
+						{
+							"name":        "get_note",
+							"description": "Reads a saved note by key",
+							"inputSchema": map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"key": map[string]any{"type": "string"},
+								},
+								"required": []string{"key"},
+							},
+						},
+					},
+				},
+			})
+
+		case "tools/call":
+			var p callToolParams
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				writeRPC(w, rpcResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error:   &rpcError{Code: -32602, Message: "invalid params"},
+				})
+				return
+			}
+
+			switch p.Name {
+			case "put_note":
+				key, okK := p.Arguments["key"].(string)
+				text, okT := p.Arguments["text"].(string)
+				if !okK || key == "" || !okT {
+					writeRPC(w, rpcResponse{
+						JSONRPC: "2.0",
+						ID:      req.ID,
+						Error:   &rpcError{Code: -32602, Message: "key and text are required"},
+					})
+					return
+				}
+
+				store.mu.Lock()
+				store.notes[key] = text
+				tag := store.tag
+				store.mu.Unlock()
+
+				msg := fmt.Sprintf("[%s] saved key=%q", tag, key)
+				writeRPC(w, rpcResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Result: map[string]any{
+						"content": []map[string]any{{"type": "text", "text": msg}},
+					},
+				})
+
+			case "get_note":
+				key, okK := p.Arguments["key"].(string)
+				if !okK || key == "" {
+					writeRPC(w, rpcResponse{
+						JSONRPC: "2.0",
+						ID:      req.ID,
+						Error:   &rpcError{Code: -32602, Message: "key is required"},
+					})
+					return
+				}
+
+				store.mu.RLock()
+				text, exists := store.notes[key]
+				tag := store.tag
+				store.mu.RUnlock()
+
+				if !exists {
+					writeRPC(w, rpcResponse{
+						JSONRPC: "2.0",
+						ID:      req.ID,
+						Error:   &rpcError{Code: -32602, Message: "note not found"},
+					})
+					return
+				}
+
+				msg := fmt.Sprintf("[%s] %s: %s", tag, key, text)
+				writeRPC(w, rpcResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Result: map[string]any{
+						"content": []map[string]any{{"type": "text", "text": msg}},
+					},
+				})
+
+			default:
+				writeRPC(w, rpcResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error:   &rpcError{Code: -32601, Message: "unknown tool"},
+				})
+			}
+
+		default:
+			writeRPC(w, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32601, Message: "method not found"},
+			})
+		}
+	})
+
+	addr := ":" + port
+	log.Printf("mcp-notes listening on %s%s (NOTES_TAG=%s)", addr, mcpPath, notesTag)
+	log.Fatal(http.ListenAndServe(addr, mux))
+}
+
+func writeRPC(w http.ResponseWriter, resp rpcResponse) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+==> ./examples/mcp-notes/Dockerfile <==
+FROM golang:1.27-alpine AS builder
+
+WORKDIR /app
+COPY go.mod ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -o /mcp-notes
+
+FROM alpine:3.20
+WORKDIR /app
+COPY --from=builder /mcp-notes /app/mcp-notes
+
+EXPOSE 8082
+CMD ["/app/mcp-notes"]
+==> ./Dockerfile <==
+FROM golang:1.27-alpine AS builder
+
+WORKDIR /app
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -o /bin/platform ./cmd/platform
+
+
+WORKDIR /app/migrate
+COPY ../internal/storage/migrations/go.mod ./internal/storage/migrations/go.sum ./
+RUN go mod download
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -o /bin/migrate ../internal/storage/migrations/main.go
+
+
+FROM alpine:3.20
+
+RUN apk add --no-cache ca-certificates tzdata
+
+WORKDIR /app
+
+COPY --from=builder /bin/platform /app/platform
+COPY --from=builder /bin/migrate /app/migrate
+COPY --from=builder /app/internal/storage/migrations /app/migrations
+
+EXPOSE 8080
+
+ENTRYPOINT ["/app/platform"]
+==> ./docker-compose.yml <==
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-mcp_platform}
+      POSTGRES_USER: ${POSTGRES_USER:-mcp_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mcp_pass}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks:
+      - mcp_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mcp_user} -d ${POSTGRES_DB:-mcp_platform}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  sysinfo:
+    build:
+      context: ./examples/sysinfo
+      dockerfile: Dockerfile
+    environment:
+      PORT: ${SYSINFO_PORT:-8081}
+      MCP_PATH: ${SYSINFO_MCP_PATH:-/mcp}
+    networks:
+      - mcp_net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:${SYSINFO_PORT:-8081}/health >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mcp-notes:
+    build:
+      context: ./examples/mcp-notes
+      dockerfile: Dockerfile
+    environment:
+      PORT: ${MCP_NOTES_PORT:-8082}
+      MCP_PATH: ${MCP_NOTES_PATH:-/mcp}
+    networks:
+      - mcp_net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:${MCP_NOTES_PORT:-8082}/health >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint: ["/app/migrate"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - mcp_net
+
+  platform:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      PORT: ${PLATFORM_PORT:-8080}
+      DATABASE_URL: ${DATABASE_URL}
+      SYSINFO_URL: ${SYSINFO_URL:-http://sysinfo:8081/mcp}
+    ports:
+      - "${PLATFORM_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      sysinfo:
+        condition: service_healthy
+    networks:
+      - mcp_net
+
+networks:
+  mcp_net:
+    name: ${MCP_NETWORK:-mcp_net}
+    driver: bridge
+
+volumes:
+  pg_data:

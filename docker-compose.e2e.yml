@@ -1,0 +1,15 @@
+name: mcp_e2e
+
+services:
+  postgres:
+    volumes: !reset []
+    tmpfs:
+      - /var/lib/postgresql/data
+
+  platform:
+    ports: !override
+      - "18080:8080"
+
+networks:
+  mcp_net:
+    name: mcp_e2e_net
