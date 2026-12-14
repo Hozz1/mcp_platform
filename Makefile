@@ -26,7 +26,10 @@ DEMO_PORT      ?= 8082
 DEMO_TAG       ?= e2e-demo
 PLATFORM_URL   ?= http://localhost:8088
 
-.PHONY: help up down restart logs ps build-images build-bins test migrate demo demo-platform health db-logs db-tables clean-mcp clean
+# E2E TESTS
+E2E_COMPOSE_FILE ?= docker-compose.e2e.yml
+
+.PHONY: help up down restart logs ps build-images build-bins test migrate demo demo-platform e2e health db-logs db-tables clean-mcp clean
 
 help:
 	@echo Available targets:
@@ -46,6 +49,8 @@ help:
 	@echo   make db-tables     - list tables in PostgreSQL
 	@echo   make clean-mcp     - force remove mcp-u* containers
 	@echo   make clean         - remove ./bin directory
+	@echo   make e2e           - run isolated httpexpect e2e tests
+
 # --- Docker Compose ---
 
 up:
@@ -101,6 +106,11 @@ demo-platform: build-images
 		-container-name "$(DEMO_CONTAINER)" \
 		-port "$(DEMO_PORT)" \
 		-notes-tag "$(DEMO_TAG)"
+
+# --- E2E TESTS  ---
+e2e:
+	docker compose -f "$(COMPOSE_FILE)" -f "$(E2E_COMPOSE_FILE)" up -d --build --wait && \
+	(go test -tags=e2e -v ./e2e/...; status=$$?; docker compose -f "$(COMPOSE_FILE)" -f "$(E2E_COMPOSE_FILE)" down -v; exit $$status)
 
 clean:
 	rm -rf ./bin
