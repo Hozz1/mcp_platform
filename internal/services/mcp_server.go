@@ -136,27 +136,37 @@ func (s *MCPServersService) ListServers(ctx context.Context, userID int64) ([]do
 	return list, nil
 }
 
-func (s *MCPServersService) DeleteServer(ctx context.Context, userID int64, name string) error {
+
+func (s *MCPServersService) DeleteServer(
+	ctx context.Context,
+	userID int64,
+	name string,
+) error {
 	cleanName := strings.TrimSpace(name)
 	if cleanName == "" {
 		return errors.New("server name is required")
+	}
+
+	srv, err := s.repo.GetByUserAndName(ctx, userID, cleanName)
+	if err != nil {
+		return fmt.Errorf("failed to get mcp server before deletion: %w", err)
+	}
+
+	// удаляем Docker-контейнер.
+	if srv.ContainerID != "" && s.dispatcher != nil {
+		if err := s.dispatcher.StopAndRemove(ctx, srv.ContainerID); err != nil {
+			return fmt.Errorf("failed to stop and remove container: %w", err)
+		}
 	}
 
 	if err := s.repo.DeleteByUserAndName(ctx, userID, cleanName); err != nil {
 		return fmt.Errorf("failed to delete mcp server: %w", err)
 	}
 
+
 	if s.cache != nil {
 		s.cache.InvalidateServer(userID, cleanName)
 	}
 
 	return nil
-}
-
-func parsePort(raw string, fallback int) int {
-	p, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil || p <= 0 || p > 65535 {
-		return fallback
-	}
-	return p
 }

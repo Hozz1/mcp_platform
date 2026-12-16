@@ -17,6 +17,8 @@ const apiKeyPrefix = "mcp_live_"
 type apiKeysRepository interface {
 	Create(ctx context.Context, key *domain.APIKey) (*domain.APIKey, error)
 	FindByKeyHash(ctx context.Context, keyHash string) (*domain.APIKey, error)
+	ListByUser(ctx context.Context, userID int64) ([]domain.APIKey, error)
+	RevokeByUser(ctx context.Context, userID int64, keyID int64) (string, error)
 }
 
 type apiKeysCache interface {
@@ -121,4 +123,44 @@ func (s *APIKeysService) AuthenticateBearer(ctx context.Context, authHeader stri
 	}
 
 	return key, nil
+}
+
+func (s *APIKeysService) ListKeys(
+	ctx context.Context,
+	userID int64,
+) ([]domain.APIKey, error) {
+	if userID <= 0 {
+		return nil, errors.New("invalid user id")
+	}
+
+	keys, err := s.repo.ListByUser(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list api keys: %w", err)
+	}
+
+	return keys, nil
+}
+
+func (s *APIKeysService) RevokeKey(
+	ctx context.Context,
+	userID int64,
+	keyID int64,
+) error {
+	if userID <= 0 {
+		return errors.New("invalid user id")
+	}
+	if keyID <= 0 {
+		return errors.New("invalid api key id")
+	}
+
+	keyHash, err := s.repo.RevokeByUser(ctx, userID, keyID)
+	if err != nil {
+		return fmt.Errorf("failed to revoke api key: %w", err)
+	}
+
+	if s.cache != nil {
+		s.cache.DeleteAPIKey(keyHash)
+	}
+
+	return nil
 }

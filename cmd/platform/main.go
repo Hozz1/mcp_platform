@@ -99,6 +99,15 @@ func main() {
 		"POST /keys",
 		authMiddleware(http.HandlerFunc(keysHandler.Create)),
 	)
+	mux.Handle(
+		"GET /keys",
+		authMiddleware(http.HandlerFunc(keysHandler.List)),
+	)
+
+	mux.Handle(
+		"DELETE /keys/{id}",
+		authMiddleware(http.HandlerFunc(keysHandler.Revoke)),
+	)
 
 	mux.Handle(
 		"POST /servers",

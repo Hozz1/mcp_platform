@@ -74,13 +74,14 @@ func New(
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	return &Proxy{
-		auth:       auth,
-		servers:    servers,
-		limiter:    limiter,
-		callLogs:   callLogs,
-		httpClient: &http.Client{Timeout: timeout},
-	}
+return &Proxy{
+    auth:       auth,
+    servers:    servers,
+    cache:      cache,
+    limiter:    limiter,
+    callLogs:   callLogs,
+    httpClient: &http.Client{Timeout: timeout},
+}
 }
 
 func (p *Proxy) recordLog(r *http.Request, entry domain.CallLog, start time.Time) {
