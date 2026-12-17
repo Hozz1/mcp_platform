@@ -94,6 +94,7 @@ services:
       - "8088:80"
     volumes:
       - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./web:/usr/share/nginx/html/ui:ro
     depends_on:
       platform:
         condition: service_healthy

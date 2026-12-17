@@ -117,6 +117,14 @@ func (s *MCPServersService) CreateServer(ctx context.Context, srv domain.MCPServ
 	return created, nil
 }
 
+func parsePort(raw string, fallback int) int {
+	p, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || p <= 0 || p > 65535 {
+		return fallback
+	}
+	return p
+}
+
 func (s *MCPServersService) ListServers(ctx context.Context, userID int64) ([]domain.MCPServer, error) {
 	if s.cache != nil {
 		if cached, ok := s.cache.GetUserServers(userID); ok {
@@ -136,7 +144,6 @@ func (s *MCPServersService) ListServers(ctx context.Context, userID int64) ([]do
 	return list, nil
 }
 
-
 func (s *MCPServersService) DeleteServer(
 	ctx context.Context,
 	userID int64,
@@ -149,20 +156,21 @@ func (s *MCPServersService) DeleteServer(
 
 	srv, err := s.repo.GetByUserAndName(ctx, userID, cleanName)
 	if err != nil {
-		return fmt.Errorf("failed to get mcp server before deletion: %w", err)
+		return fmt.Errorf("failed to get mcp server: %w", err)
 	}
 
-	// удаляем Docker-контейнер.
 	if srv.ContainerID != "" && s.dispatcher != nil {
-		if err := s.dispatcher.StopAndRemove(ctx, srv.ContainerID); err != nil {
-			return fmt.Errorf("failed to stop and remove container: %w", err)
+		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+
+		if stopErr := s.dispatcher.StopAndRemove(stopCtx, srv.ContainerID); stopErr != nil {
+			return fmt.Errorf("failed to stop and remove container %q: %w", srv.ContainerID, stopErr)
 		}
 	}
 
 	if err := s.repo.DeleteByUserAndName(ctx, userID, cleanName); err != nil {
 		return fmt.Errorf("failed to delete mcp server: %w", err)
 	}
-
 
 	if s.cache != nil {
 		s.cache.InvalidateServer(userID, cleanName)

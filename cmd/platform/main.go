@@ -88,7 +88,7 @@ func main() {
 		apiKeysSvc.AuthenticateBearer,
 	)
 	limiter := authlimit.NewMemoryLimiter(time.Minute)
-	mcpProxy := mcpproxy.New(apiKeysSvc, serversSvc, memCache, limiter, callLogRepo, 5*time.Second)
+	mcpProxy := mcpproxy.New(apiKeysSvc, serversSvc, memCache, limiter, callLogRepo, 15*time.Second)
 	callLogsHandler := handlers.NewCallLogsHandler(callLogRepo)
 
 	mux := http.NewServeMux()

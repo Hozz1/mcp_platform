@@ -1,0 +1,855 @@
+<!DOCTYPE html>
+<html lang="ru" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MCP Platform Control Panel</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            bg: '#0b0f19',
+            card: '#111827',
+            border: '#1f2937'
+          }
+        }
+      }
+    }
+  </script>
+</head>
+<body class="bg-bg text-gray-100 min-h-screen font-sans antialiased">
+
+  <!-- Top Navbar -->
+  <header class="border-b border-border bg-card/80 backdrop-blur sticky top-0 z-20">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-4">
+      <div class="flex items-center gap-3">
+        <div class="w-3 h-3 rounded-full bg-emerald-500 animate-pulse" id="health-dot" title="Checking health..."></div>
+        <h1 class="text-lg font-bold tracking-tight text-white">MCP Platform</h1>
+        <span class="text-xs px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">v1</span>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2 text-sm">
+        <input id="base-url" type="text" value="" placeholder="Platform URL (пусто = текущий хост)"
+          class="bg-gray-900 border border-gray-700 rounded px-2.5 py-1.5 text-xs w-52 focus:outline-none focus:border-indigo-500" />
+        <input id="api-key" type="password" placeholder="Bearer mcp_live_..."
+          class="bg-gray-900 border border-gray-700 rounded px-2.5 py-1.5 text-xs w-64 font-mono focus:outline-none focus:border-indigo-500" />
+        <button onclick="saveAuth()" class="bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-1.5 rounded text-xs font-medium transition">
+          Сохранить
+        </button>
+        <button onclick="openRegisterModal()" class="bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-200 px-3 py-1.5 rounded text-xs font-medium transition">
+          + Регистрация
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Toast notification -->
+  <div id="toast" class="fixed bottom-4 right-4 z-50 hidden max-w-md px-4 py-3 rounded-lg shadow-lg border text-sm transition-all"></div>
+
+  <!-- Main Content -->
+  <main class="max-w-7xl mx-auto px-4 py-6 space-y-6">
+
+    <!-- Tabs -->
+    <div class="flex flex-wrap border-b border-border gap-6 text-sm font-medium">
+      <button onclick="switchTab('chat')" id="tab-chat" class="pb-3 border-b-2 border-indigo-500 text-white">Чат с LLM</button>
+      <button onclick="switchTab('servers')" id="tab-servers" class="pb-3 border-b-2 border-transparent text-gray-400 hover:text-gray-200">MCP Серверы</button>
+      <button onclick="switchTab('playground')" id="tab-playground" class="pb-3 border-b-2 border-transparent text-gray-400 hover:text-gray-200">MCP Песочница (RPC)</button>
+      <button onclick="switchTab('logs')" id="tab-logs" class="pb-3 border-b-2 border-transparent text-gray-400 hover:text-gray-200">Логи вызовов</button>
+      <button onclick="switchTab('keys')" id="tab-keys" class="pb-3 border-b-2 border-transparent text-gray-400 hover:text-gray-200">Выпуск API-ключей</button>
+    </div>
+
+    <!-- TAB 0: LLM CHAT -->
+    <section id="view-chat" class="grid grid-cols-1 lg:grid-cols-4 gap-6">
+      <!-- LLM Settings Sidebar -->
+      <div class="bg-card border border-border rounded-xl p-4 space-y-4 h-fit text-sm">
+        <h2 class="text-sm font-semibold text-white">Параметры агента</h2>
+
+        <div>
+          <label class="block text-xs text-gray-400 mb-1">Ollama URL</label>
+          <input id="ollama-url" type="text" value="http://localhost:11434"
+            class="w-full bg-gray-900 border border-gray-700 rounded px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:border-indigo-500" />
+        </div>
+
+        <div>
+          <label class="block text-xs text-gray-400 mb-1">Модель</label>
+          <input id="ollama-model" type="text" value="qwen3.5:4b"
+            class="w-full bg-gray-900 border border-gray-700 rounded px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:border-indigo-500" />
+        </div>
+
+        <div>
+          <label class="block text-xs text-gray-400 mb-1">Макс. шагов тулов</label>
+          <input id="max-rounds" type="number" value="8" min="1" max="20"
+            class="w-full bg-gray-900 border border-gray-700 rounded px-2.5 py-1.5 text-xs focus:outline-none focus:border-indigo-500" />
+        </div>
+
+        <div class="pt-2 border-t border-gray-800 space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="text-xs text-gray-400">MCP Tools:</span>
+            <button type="button" onclick="syncChatTools()" class="text-xs text-indigo-400 hover:text-indigo-300">Обновить</button>
+          </div>
+          <div id="chat-tools-badges" class="flex flex-wrap gap-1">
+            <span class="text-xs text-gray-500">Не загружены</span>
+          </div>
+        </div>
+
+        <button type="button" onclick="resetChat()" class="w-full text-xs bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-300 py-1.5 rounded transition">
+          Очистить диалог
+        </button>
+      </div>
+
+      <!-- Chat Window -->
+      <div class="lg:col-span-3 bg-card border border-border rounded-xl flex flex-col h-[620px]">
+        <div id="chat-messages" class="flex-1 p-4 overflow-y-auto space-y-4 text-sm">
+          <div class="p-3 rounded-lg bg-gray-900/70 border border-gray-800 text-gray-300 text-xs">
+            Агент готов. Напиши запрос — например: <em>«Какая погода в Москве?»</em>, <em>«Сохрани заметку key=todo, text=допилить UI»</em> или <em>«Сложи 7 и 8»</em>.
+          </div>
+        </div>
+
+        <form onsubmit="sendChatMessage(event)" class="p-3 border-t border-border flex gap-2">
+          <input id="chat-input" type="text" placeholder="Напиши сообщение модели..." autocomplete="off"
+            class="flex-1 bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-indigo-500" />
+          <button id="chat-send-btn" type="submit" class="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white px-4 py-2 rounded-lg text-sm font-medium transition">
+            Отправить
+          </button>
+        </form>
+      </div>
+    </section>
+
+    <!-- TAB 1: SERVERS -->
+    <section id="view-servers" class="hidden grid-cols-1 lg:grid-cols-3 gap-6">
+      <div class="bg-card border border-border rounded-xl p-5 space-y-4 h-fit">
+        <h2 class="text-base font-semibold text-white">Запустить / Подключить MCP</h2>
+        
+        <div class="flex gap-1.5 flex-wrap">
+          <span class="text-xs text-gray-400 w-full">Быстрые пресеты:</span>
+          <button type="button" onclick="applyPreset('notes')" class="text-xs bg-gray-800 hover:bg-gray-700 px-2 py-1 rounded border border-gray-700">mcp-notes</button>
+          <button type="button" onclick="applyPreset('sysinfo')" class="text-xs bg-gray-800 hover:bg-gray-700 px-2 py-1 rounded border border-gray-700">sysinfo</button>
+          <button type="button" onclick="applyPreset('weather')" class="text-xs bg-gray-800 hover:bg-gray-700 px-2 py-1 rounded border border-gray-700">mcp-weather</button>
+        </div>
+
+        <form onsubmit="createServer(event)" class="space-y-3 text-sm">
+          <div>
+            <label class="block text-xs text-gray-400 mb-1">Имя сервера *</label>
+            <input id="srv-name" required placeholder="my-notes" pattern="^[a-zA-Z0-9][a-zA-Z0-9_-]{1,62}$"
+              class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm focus:outline-none focus:border-indigo-500" />
+          </div>
+
+          <div>
+            <label class="block text-xs text-gray-400 mb-1">Docker Image (если поднимаем контейнер)</label>
+            <input id="srv-image" placeholder="mcp-notes:latest"
+              class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm font-mono focus:outline-none focus:border-indigo-500" />
+          </div>
+
+          <div>
+            <label class="block text-xs text-gray-400 mb-1">Endpoint URL (опционально, если внешний)</label>
+            <input id="srv-endpoint" placeholder="http://sysinfo:8081/mcp"
+              class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm font-mono focus:outline-none focus:border-indigo-500" />
+          </div>
+
+          <div>
+            <label class="block text-xs text-gray-400 mb-1">Rate Limit (req/min)</label>
+            <input id="srv-rate" type="number" value="60" min="0"
+              class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm focus:outline-none focus:border-indigo-500" />
+          </div>
+
+          <div>
+            <label class="block text-xs text-gray-400 mb-1">ENV переменные (JSON)</label>
+            <textarea id="srv-env" rows="3" placeholder='{"PORT": "8082", "NOTES_TAG": "ui"}'
+              class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-xs font-mono focus:outline-none focus:border-indigo-500">{}</textarea>
+          </div>
+
+          <button type="submit" class="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-medium py-2 rounded-lg transition">
+            Создать сервер
+          </button>
+        </form>
+      </div>
+
+      <div class="lg:col-span-2 bg-card border border-border rounded-xl p-5 space-y-4">
+        <div class="flex items-center justify-between">
+          <h2 class="text-base font-semibold text-white">Активные серверы</h2>
+          <button onclick="loadServers()" class="text-xs bg-gray-800 hover:bg-gray-700 px-3 py-1.5 rounded border border-gray-700">
+            Обновить
+          </button>
+        </div>
+
+        <div id="servers-list" class="space-y-3">
+          <p class="text-sm text-gray-500">Укажите API-ключ и нажмите «Обновить»...</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: MCP PLAYGROUND -->
+    <section id="view-playground" class="hidden grid-cols-1 lg:grid-cols-2 gap-6">
+      <div class="bg-card border border-border rounded-xl p-5 space-y-4">
+        <div class="flex items-center justify-between">
+          <h2 class="text-base font-semibold text-white">JSON-RPC 2.0 Запрос (<code class="text-indigo-400">POST /mcp</code>)</h2>
+          <div class="flex gap-2">
+            <button onclick="sendQuickRPC('initialize')" class="text-xs bg-gray-800 hover:bg-gray-700 px-2.5 py-1 rounded border border-gray-700">initialize</button>
+            <button onclick="sendQuickRPC('tools/list')" class="text-xs bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 px-2.5 py-1 rounded border border-indigo-500/40">tools/list</button>
+          </div>
+        </div>
+
+        <div class="p-3 bg-gray-900/80 border border-gray-800 rounded-lg space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-medium text-gray-300">Доступные инструменты (из tools/list):</span>
+            <span id="tools-count" class="text-xs text-gray-500">0 тулов</span>
+          </div>
+          <div id="discovered-tools" class="flex flex-wrap gap-1.5">
+            <span class="text-xs text-gray-500">Нажмите tools/list, чтобы загрузить список инструментов</span>
+          </div>
+        </div>
+
+        <div class="space-y-3 text-sm">
+          <div>
+            <label class="block text-xs text-gray-400 mb-1">Имя инструмента (для <code>tools/call</code>)</label>
+            <input id="rpc-tool-name" placeholder="get_weather / put_note / add_numbers"
+              class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm font-mono focus:outline-none focus:border-indigo-500" />
+          </div>
+
+          <div>
+            <label class="block text-xs text-gray-400 mb-1">Arguments (JSON)</label>
+            <textarea id="rpc-tool-args" rows="5" class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-xs font-mono focus:outline-none focus:border-indigo-500">{}</textarea>
+          </div>
+
+          <button onclick="callTool()" class="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-medium py-2 rounded-lg transition">
+            Выполнить tools/call
+          </button>
+        </div>
+      </div>
+
+      <div class="bg-card border border-border rounded-xl p-5 flex flex-col">
+        <div class="flex items-center justify-between mb-3">
+          <h2 class="text-base font-semibold text-white">Ответ платформы</h2>
+          <span id="rpc-latency" class="text-xs font-mono text-gray-400"></span>
+        </div>
+        <pre id="rpc-output" class="flex-1 bg-gray-950 border border-gray-800 rounded-lg p-4 text-xs font-mono text-emerald-300 overflow-auto max-h-[460px]">// Здесь появится JSON-ответ...</pre>
+      </div>
+    </section>
+
+    <!-- TAB 3: CALL LOGS -->
+    <section id="view-logs" class="hidden bg-card border border-border rounded-xl p-5 space-y-4">
+      <div class="flex items-center justify-between">
+        <h2 class="text-base font-semibold text-white">История вызовов (<code class="text-indigo-400">GET /logs</code>)</h2>
+        <div class="flex items-center gap-2">
+          <select id="logs-limit" class="bg-gray-900 border border-gray-700 rounded px-2 py-1 text-xs">
+            <option value="20">20 записей</option>
+            <option value="50">50 записей</option>
+            <option value="100">100 записей</option>
+          </select>
+          <button onclick="loadLogs()" class="text-xs bg-gray-800 hover:bg-gray-700 px-3 py-1.5 rounded border border-gray-700">Обновить</button>
+        </div>
+      </div>
+
+      <div class="overflow-x-auto">
+        <table class="w-full text-left border-collapse text-xs">
+          <thead>
+            <tr class="border-b border-gray-800 text-gray-400">
+              <th class="py-2.5 px-3">Время</th>
+              <th class="py-2.5 px-3">Метод</th>
+              <th class="py-2.5 px-3">Сервер</th>
+              <th class="py-2.5 px-3">Инструмент</th>
+              <th class="py-2.5 px-3">Статус</th>
+              <th class="py-2.5 px-3">Длит.</th>
+              <th class="py-2.5 px-3">Ошибка</th>
+            </tr>
+          </thead>
+          <tbody id="logs-tbody" class="divide-y divide-gray-800/60 font-mono">
+            <tr><td colspan="7" class="py-4 text-center text-gray-500 font-sans">Нет данных</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 4: API KEYS -->
+    <section id="view-keys" class="hidden max-w-xl bg-card border border-border rounded-xl p-5 space-y-4">
+      <h2 class="text-base font-semibold text-white">Выпустить дополнительный API-ключ (<code class="text-indigo-400">POST /keys</code>)</h2>
+      <form onsubmit="issueNewKey(event)" class="space-y-3 text-sm">
+        <div>
+          <label class="block text-xs text-gray-400 mb-1">Метка ключа (label) *</label>
+          <input id="new-key-label" required placeholder="frontend-dev"
+            class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm focus:outline-none focus:border-indigo-500" />
+        </div>
+        <div>
+          <label class="block text-xs text-gray-400 mb-1">Rate Limit (запросов в минуту)</label>
+          <input id="new-key-rate" type="number" value="60" min="0"
+            class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm focus:outline-none focus:border-indigo-500" />
+        </div>
+        <button type="submit" class="bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-2 rounded-lg text-sm font-medium transition">
+          Сгенерировать ключ
+        </button>
+      </form>
+
+      <div id="issued-key-box" class="hidden p-3 bg-emerald-950/40 border border-emerald-700/50 rounded-lg space-y-1">
+        <p class="text-xs text-emerald-300 font-medium">Новый токен создан (скопируйте сейчас, он больше не отобразится):</p>
+        <code id="issued-key-token" class="block text-xs font-mono text-white bg-black/50 p-2 rounded select-all break-all"></code>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Register Modal -->
+  <div id="register-modal" class="fixed inset-0 bg-black/70 backdrop-blur-sm hidden items-center justify-center z-40 p-4">
+    <div class="bg-card border border-border rounded-xl max-w-md w-full p-6 space-y-4">
+      <div class="flex justify-between items-center">
+        <h3 class="text-base font-semibold text-white">Регистрация пользователя (<code class="text-indigo-400">POST /register</code>)</h3>
+        <button onclick="closeRegisterModal()" class="text-gray-400 hover:text-white">&times;</button>
+      </div>
+      <form onsubmit="registerUser(event)" class="space-y-3 text-sm">
+        <div>
+          <label class="block text-xs text-gray-400 mb-1">Имя пользователя *</label>
+          <input id="reg-name" required placeholder="dmitry"
+            class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm focus:outline-none focus:border-indigo-500" />
+        </div>
+        <div>
+          <label class="block text-xs text-gray-400 mb-1">Метка начального ключа</label>
+          <input id="reg-label" value="web-ui"
+            class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm focus:outline-none focus:border-indigo-500" />
+        </div>
+        <div>
+          <label class="block text-xs text-gray-400 mb-1">Rate Limit (req/min)</label>
+          <input id="reg-rate" type="number" value="120" min="0"
+            class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm focus:outline-none focus:border-indigo-500" />
+        </div>
+        <div class="flex justify-end gap-2 pt-2">
+          <button type="button" onclick="closeRegisterModal()" class="px-3 py-1.5 text-xs bg-gray-800 rounded">Отмена</button>
+          <button type="submit" class="px-4 py-1.5 text-xs bg-indigo-600 hover:bg-indigo-500 text-white rounded font-medium">Создать и войти</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script>
+    let rpcSeq = 1;
+    let discoveredToolsCache = [];
+    let ollamaToolsCache = [];
+
+    const SYSTEM_PROMPT =
+      'Ты полезный ассистент. У тебя есть доступ к MCP-инструментам (заметки, системное время/математика, погода). ' +
+      'Всегда вызывай подходящие инструменты вместо догадок, если задача требует актуальных данных, вычислений или работы с заметками. ' +
+      'Отвечай кратко, точно и на русском языке.';
+
+    let chatHistory = [{ role: 'system', content: SYSTEM_PROMPT }];
+
+    function getBaseUrl() {
+      const val = document.getElementById('base-url').value.trim().replace(/\/+$/, '');
+      return val || window.location.origin;
+    }
+
+    function getApiKey() {
+      return document.getElementById('api-key').value.trim();
+    }
+
+    function getOllamaUrl() {
+      return (document.getElementById('ollama-url').value.trim() || 'http://localhost:11434').replace(/\/+$/, '');
+    }
+
+    function getOllamaModel() {
+      return document.getElementById('ollama-model').value.trim() || 'qwen3.5:4b';
+    }
+
+    function showToast(msg, isError = false) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.className = `fixed bottom-4 right-4 z-50 max-w-md px-4 py-3 rounded-lg shadow-lg border text-sm ${
+        isError ? 'bg-red-950/90 border-red-700 text-red-200' : 'bg-emerald-950/90 border-emerald-700 text-emerald-200'
+      }`;
+      el.classList.remove('hidden');
+      setTimeout(() => el.classList.add('hidden'), 4000);
+    }
+
+    function saveAuth() {
+      localStorage.setItem('mcp_base_url', document.getElementById('base-url').value.trim());
+      localStorage.setItem('mcp_api_key', getApiKey());
+      localStorage.setItem('mcp_ollama_url', getOllamaUrl());
+      localStorage.setItem('mcp_ollama_model', getOllamaModel());
+      showToast('Настройки сохранены');
+      checkHealth();
+      loadServers();
+      syncChatTools();
+    }
+
+    async function apiFetch(path, options = {}) {
+      const url = getBaseUrl() + path;
+      const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+      const key = getApiKey();
+      if (key) headers['Authorization'] = 'Bearer ' + key;
+
+      const res = await fetch(url, { ...options, headers });
+      if (res.status === 204) return null;
+
+      const text = await res.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+
+      if (!res.ok) {
+        const errMsg = (data && (data.message || data.error)) || `HTTP ${res.status}`;
+        throw new Error(errMsg);
+      }
+      return data;
+    }
+
+    async function checkHealth() {
+      const dot = document.getElementById('health-dot');
+      try {
+        await apiFetch('/readyz');
+        dot.className = 'w-3 h-3 rounded-full bg-emerald-500';
+        dot.title = 'Platform & DB Ready';
+      } catch {
+        dot.className = 'w-3 h-3 rounded-full bg-red-500';
+        dot.title = 'Platform unavailable';
+      }
+    }
+
+    function switchTab(tab) {
+      ['chat', 'servers', 'playground', 'logs', 'keys'].forEach(t => {
+        const view = document.getElementById('view-' + t);
+        const btn = document.getElementById('tab-' + t);
+        if (t === tab) {
+          view.classList.remove('hidden');
+          if (t === 'chat' || t === 'servers' || t === 'playground') view.classList.add('grid');
+          btn.className = 'pb-3 border-b-2 border-indigo-500 text-white';
+        } else {
+          view.classList.add('hidden');
+          view.classList.remove('grid');
+          btn.className = 'pb-3 border-b-2 border-transparent text-gray-400 hover:text-gray-200';
+        }
+      });
+      if (tab === 'chat') syncChatTools();
+      if (tab === 'servers') loadServers();
+      if (tab === 'logs') loadLogs();
+    }
+
+    // --- LLM Chat ---
+    function appendBubble(role, text, meta = '') {
+      const box = document.getElementById('chat-messages');
+      const wrap = document.createElement('div');
+      const isUser = role === 'user';
+      const isTool = role === 'tool';
+
+      wrap.className = `p-3.5 rounded-xl border text-sm whitespace-pre-wrap ${
+        isUser
+          ? 'bg-indigo-600/20 border-indigo-500/40 text-white ml-10'
+          : isTool
+          ? 'bg-gray-900/90 border-amber-500/30 text-amber-200 font-mono text-xs mr-6'
+          : 'bg-gray-900 border-gray-800 text-gray-100 mr-10'
+      }`;
+
+      const label = isUser ? 'Вы' : isTool ? `MCP Tool · ${meta}` : `Агент (${getOllamaModel()})`;
+      wrap.innerHTML = `<div class="text-[11px] uppercase tracking-wider text-gray-400 mb-1">${label}</div><div>${escapeHtml(text)}</div>`;
+      box.appendChild(wrap);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    }
+
+    function resetChat() {
+      chatHistory = [{ role: 'system', content: SYSTEM_PROMPT }];
+      document.getElementById('chat-messages').innerHTML =
+        '<div class="p-3 rounded-lg bg-gray-900/70 border border-gray-800 text-gray-300 text-xs">История диалога очищена.</div>';
+    }
+
+    async function syncChatTools() {
+      const badgeBox = document.getElementById('chat-tools-badges');
+      if (!getApiKey()) {
+        badgeBox.innerHTML = '<span class="text-xs text-gray-500">Нужен API-ключ</span>';
+        return;
+      }
+      try {
+        await apiFetch('/mcp', {
+          method: 'POST',
+          body: JSON.stringify({ jsonrpc: '2.0', id: rpcSeq++, method: 'initialize' })
+        });
+        const res = await apiFetch('/mcp', {
+          method: 'POST',
+          body: JSON.stringify({ jsonrpc: '2.0', id: rpcSeq++, method: 'tools/list' })
+        });
+        const tools = (res && res.result && res.result.tools) || [];
+        ollamaToolsCache = tools.map(t => ({
+          type: 'function',
+          function: {
+            name: t.name,
+            description: t.description || '',
+            parameters: t.inputSchema || { type: 'object', properties: {} }
+          }
+        }));
+        if (tools.length === 0) {
+          badgeBox.innerHTML = '<span class="text-xs text-amber-400">0 тулов (проверь серверы)</span>';
+          return;
+        }
+        badgeBox.innerHTML = tools.map(t =>
+          `<span class="text-[11px] font-mono bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 px-2 py-0.5 rounded">${escapeHtml(t.name)}</span>`
+        ).join('');
+      } catch (err) {
+        badgeBox.innerHTML = `<span class="text-xs text-red-400">${escapeHtml(err.message)}</span>`;
+      }
+    }
+
+    async function askOllamaChat(messages, tools) {
+      const res = await fetch(getOllamaUrl() + '/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: getOllamaModel(),
+          messages,
+          tools,
+          stream: false,
+          think: false
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        throw new Error(data.error || `Ollama HTTP ${res.status}`);
+      }
+      return data.message;
+    }
+
+    async function sendChatMessage(e) {
+      e.preventDefault();
+      const input = document.getElementById('chat-input');
+      const btn = document.getElementById('chat-send-btn');
+      const text = input.value.trim();
+      if (!text) return;
+
+      if (ollamaToolsCache.length === 0 && getApiKey()) {
+        await syncChatTools();
+      }
+
+      input.value = '';
+      btn.disabled = true;
+      chatHistory.push({ role: 'user', content: text });
+      appendBubble('user', text);
+
+      const maxRounds = Math.max(1, Math.min(20, Number(document.getElementById('max-rounds').value) || 8));
+
+      try {
+        for (let round = 0; round < maxRounds; round++) {
+          const msg = await askOllamaChat(chatHistory, ollamaToolsCache);
+          chatHistory.push(msg);
+
+          const toolCalls = msg.tool_calls || [];
+          if (toolCalls.length === 0) {
+            appendBubble('assistant', (msg.content || '').trim() || '(пустой ответ)');
+            return;
+          }
+
+          for (const tc of toolCalls) {
+            const toolName = tc.function?.name || '';
+            const args = tc.function?.arguments || {};
+            let toolContent = '';
+            try {
+              const rpcRes = await apiFetch('/mcp', {
+                method: 'POST',
+                body: JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: rpcSeq++,
+                  method: 'tools/call',
+                  params: { name: toolName, arguments: args }
+                })
+              });
+              if (rpcRes?.error) {
+                toolContent = JSON.stringify({ error: rpcRes.error.message });
+              } else if (rpcRes?.result?.isError) {
+                const errText = (rpcRes.result.content || []).map(c => c.text).filter(Boolean).join('; ');
+                toolContent = JSON.stringify({ error: errText || 'tool error' });
+              } else {
+                toolContent = JSON.stringify(rpcRes?.result ?? rpcRes);
+              }
+            } catch (err) {
+              toolContent = JSON.stringify({ error: err.message });
+            }
+
+            appendBubble('tool', `args: ${JSON.stringify(args)}\nresult: ${toolContent}`, toolName);
+            chatHistory.push({ role: 'tool', content: toolContent });
+          }
+        }
+        showToast(`Достигнут лимит шагов тулов (${maxRounds})`, true);
+      } catch (err) {
+        showToast(err.message, true);
+        appendBubble('assistant', `Ошибка: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        input.focus();
+      }
+    }
+
+    // --- Register ---
+    function openRegisterModal() {
+      document.getElementById('register-modal').classList.remove('hidden');
+      document.getElementById('register-modal').classList.add('flex');
+    }
+    function closeRegisterModal() {
+      document.getElementById('register-modal').classList.add('hidden');
+      document.getElementById('register-modal').classList.remove('flex');
+    }
+
+    async function registerUser(e) {
+      e.preventDefault();
+      try {
+        const res = await apiFetch('/register', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: document.getElementById('reg-name').value.trim(),
+            key_label: document.getElementById('reg-label').value.trim(),
+            rate_limit_per_min: Number(document.getElementById('reg-rate').value) || 60
+          })
+        });
+        document.getElementById('api-key').value = res.token;
+        localStorage.setItem('mcp_api_key', res.token);
+        closeRegisterModal();
+        showToast(`Пользователь ${res.name} создан! Токен сохранен.`);
+        loadServers();
+        syncChatTools();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    // --- Servers ---
+    function applyPreset(type) {
+      if (type === 'notes') {
+        document.getElementById('srv-name').value = 'my-notes';
+        document.getElementById('srv-image').value = 'mcp-notes:latest';
+        document.getElementById('srv-endpoint').value = '';
+        document.getElementById('srv-env').value = JSON.stringify({ PORT: '8082', NOTES_TAG: 'web-ui' }, null, 2);
+      } else if (type === 'sysinfo') {
+        document.getElementById('srv-name').value = 'my-sysinfo';
+        document.getElementById('srv-image').value = 'sysinfo:latest';
+        document.getElementById('srv-endpoint').value = '';
+        document.getElementById('srv-env').value = JSON.stringify({ PORT: '8081' }, null, 2);
+      } else if (type === 'weather') {
+        document.getElementById('srv-name').value = 'my-weather';
+        document.getElementById('srv-image').value = 'mcp-weather:latest';
+        document.getElementById('srv-endpoint').value = '';
+        document.getElementById('srv-env').value = JSON.stringify({ PORT: '8083', DEFAULT_CITY: 'Amsterdam' }, null, 2);
+      }
+    }
+
+    async function createServer(e) {
+      e.preventDefault();
+      let envObj = {};
+      try {
+        const rawEnv = document.getElementById('srv-env').value.trim();
+        if (rawEnv) envObj = JSON.parse(rawEnv);
+      } catch {
+        return showToast('Невалидный JSON в поле ENV', true);
+      }
+
+      try {
+        await apiFetch('/servers', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: document.getElementById('srv-name').value.trim(),
+            image: document.getElementById('srv-image').value.trim(),
+            endpoint: document.getElementById('srv-endpoint').value.trim(),
+            rate_limit_per_min: Number(document.getElementById('srv-rate').value) || 60,
+            env: envObj
+          })
+        });
+        showToast('MCP-сервер успешно создан');
+        loadServers();
+        syncChatTools();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function loadServers() {
+      const container = document.getElementById('servers-list');
+      if (!getApiKey()) return;
+      try {
+        const data = await apiFetch('/servers');
+        const list = (data && data.servers) || [];
+        if (list.length === 0) {
+          container.innerHTML = '<p class="text-sm text-gray-500">Серверов пока нет. Создайте первый слева.</p>';
+          return;
+        }
+        container.innerHTML = list.map(s => `
+          <div class="p-4 bg-gray-900/70 border border-gray-800 rounded-lg flex flex-wrap items-center justify-between gap-4">
+            <div class="space-y-1">
+              <div class="flex items-center gap-2">
+                <span class="font-semibold text-white">${escapeHtml(s.name)}</span>
+                <span class="text-[11px] px-2 py-0.5 rounded-full ${
+                  s.status === 'running' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'
+                }">${escapeHtml(s.status)}</span>
+                ${s.image ? `<span class="text-xs font-mono text-gray-400 bg-gray-800 px-2 py-0.5 rounded">${escapeHtml(s.image)}</span>` : ''}
+              </div>
+              <div class="text-xs font-mono text-gray-400">
+                Endpoint: <span class="text-gray-300">${escapeHtml(s.endpoint || '—')}</span>
+                ${s.container_id ? ` | Container: <span class="text-gray-300">${escapeHtml(s.container_id.slice(0, 12))}</span>` : ''}
+              </div>
+            </div>
+            <button onclick="deleteServer('${escapeHtml(s.name)}')" class="text-xs bg-red-950/60 hover:bg-red-900/80 text-red-300 border border-red-800/50 px-3 py-1.5 rounded transition">
+              Удалить
+            </button>
+          </div>
+        `).join('');
+      } catch (err) {
+        container.innerHTML = `<p class="text-sm text-red-400">Ошибка: ${escapeHtml(err.message)}</p>`;
+      }
+    }
+
+    async function deleteServer(name) {
+      if (!confirm(`Удалить сервер "${name}"?`)) return;
+      try {
+        await apiFetch(`/servers/${encodeURIComponent(name)}`, { method: 'DELETE' });
+        showToast(`Сервер ${name} удален`);
+        loadServers();
+        syncChatTools();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    // --- MCP RPC ---
+    async function sendRPC(payload) {
+      const out = document.getElementById('rpc-output');
+      const lat = document.getElementById('rpc-latency');
+      out.textContent = 'Выполнение запроса...';
+      const t0 = performance.now();
+      try {
+        const res = await apiFetch('/mcp', {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        });
+        const ms = Math.round(performance.now() - t0);
+        lat.textContent = `${ms} ms`;
+        out.textContent = JSON.stringify(res, null, 2);
+        return res;
+      } catch (err) {
+        lat.textContent = 'error';
+        out.textContent = `Ошибка: ${err.message}`;
+        throw err;
+      }
+    }
+
+    async function sendQuickRPC(method) {
+      const res = await sendRPC({ jsonrpc: '2.0', id: rpcSeq++, method });
+      if (method === 'tools/list' && res && res.result && Array.isArray(res.result.tools)) {
+        discoveredToolsCache = res.result.tools;
+        renderDiscoveredTools();
+      }
+    }
+
+    function renderDiscoveredTools() {
+      const box = document.getElementById('discovered-tools');
+      document.getElementById('tools-count').textContent = `${discoveredToolsCache.length} тулов`;
+      if (discoveredToolsCache.length === 0) {
+        box.innerHTML = '<span class="text-xs text-gray-500">Инструменты не найдены</span>';
+        return;
+      }
+      box.innerHTML = discoveredToolsCache.map((t, idx) => `
+        <button type="button" onclick="selectTool(${idx})" title="${escapeHtml(t.description || '')}"
+          class="text-xs font-mono bg-indigo-950/60 hover:bg-indigo-900/80 text-indigo-200 border border-indigo-700/50 px-2.5 py-1 rounded">
+          ${escapeHtml(t.name)}
+        </button>
+      `).join('');
+    }
+
+    function selectTool(idx) {
+      const tool = discoveredToolsCache[idx];
+      if (!tool) return;
+      document.getElementById('rpc-tool-name').value = tool.name;
+      const sample = {};
+      if (tool.inputSchema && tool.inputSchema.properties) {
+        for (const [k, prop] of Object.entries(tool.inputSchema.properties)) {
+          sample[k] = prop.type === 'number' ? 0 : '';
+        }
+      }
+      document.getElementById('rpc-tool-args').value = JSON.stringify(sample, null, 2);
+    }
+
+    async function callTool() {
+      const name = document.getElementById('rpc-tool-name').value.trim();
+      if (!name) return showToast('Укажите имя инструмента', true);
+      let args = {};
+      try {
+        const raw = document.getElementById('rpc-tool-args').value.trim();
+        if (raw) args = JSON.parse(raw);
+      } catch {
+        return showToast('Невалидный JSON в Arguments', true);
+      }
+      await sendRPC({
+        jsonrpc: '2.0',
+        id: rpcSeq++,
+        method: 'tools/call',
+        params: { name, arguments: args }
+      });
+    }
+
+    // --- Logs ---
+    async function loadLogs() {
+      const tbody = document.getElementById('logs-tbody');
+      const limit = document.getElementById('logs-limit').value;
+      try {
+        const data = await apiFetch(`/logs?limit=${limit}`);
+        const logs = (data && data.logs) || [];
+        if (logs.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="7" class="py-4 text-center text-gray-500 font-sans">Логов пока нет</td></tr>';
+          return;
+        }
+        tbody.innerHTML = logs.map(l => `
+          <tr class="hover:bg-gray-900/50">
+            <td class="py-2 px-3 text-gray-400">${new Date(l.created_at).toLocaleTimeString()}</td>
+            <td class="py-2 px-3 text-indigo-300">${escapeHtml(l.method)}</td>
+            <td class="py-2 px-3">${escapeHtml(l.server_name || '—')}</td>
+            <td class="py-2 px-3 text-gray-200">${escapeHtml(l.tool_name || '—')}</td>
+            <td class="py-2 px-3">
+              <span class="px-1.5 py-0.5 rounded text-[11px] ${
+                l.status === 'ok' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-red-500/20 text-red-300'
+              }">${escapeHtml(l.status)}</span>
+            </td>
+            <td class="py-2 px-3 text-gray-400">${l.duration_ms} ms</td>
+            <td class="py-2 px-3 text-red-400 max-w-xs truncate" title="${escapeHtml(l.error_message || '')}">${escapeHtml(l.error_message || '')}</td>
+          </tr>
+        `).join('');
+      } catch (err) {
+        tbody.innerHTML = `<tr><td colspan="7" class="py-4 text-center text-red-400 font-sans">${escapeHtml(err.message)}</td></tr>`;
+      }
+    }
+
+    // --- Keys ---
+    async function issueNewKey(e) {
+      e.preventDefault();
+      try {
+        const res = await apiFetch('/keys', {
+          method: 'POST',
+          body: JSON.stringify({
+            label: document.getElementById('new-key-label').value.trim(),
+            rate_limit_per_min: Number(document.getElementById('new-key-rate').value) || 60
+          })
+        });
+        document.getElementById('issued-key-token').textContent = res.token;
+        document.getElementById('issued-key-box').classList.remove('hidden');
+        showToast('API-ключ выпущен');
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    // Init
+    window.addEventListener('DOMContentLoaded', () => {
+      document.getElementById('base-url').value = localStorage.getItem('mcp_base_url') || '';
+      document.getElementById('api-key').value = localStorage.getItem('mcp_api_key') || '';
+      if (localStorage.getItem('mcp_ollama_url')) {
+        document.getElementById('ollama-url').value = localStorage.getItem('mcp_ollama_url');
+      }
+      if (localStorage.getItem('mcp_ollama_model')) {
+        document.getElementById('ollama-model').value = localStorage.getItem('mcp_ollama_model');
+      }
+      checkHealth();
+      if (getApiKey()) {
+        loadServers();
+        syncChatTools();
+      }
+    });
+  </script>
+</body>
+</html>

@@ -26,10 +26,14 @@ DEMO_PORT      ?= 8082
 DEMO_TAG       ?= e2e-demo
 PLATFORM_URL   ?= http://localhost:8088
 
+<<<<<<< HEAD
 # E2E TESTS
 E2E_COMPOSE_FILE ?= docker-compose.e2e.yml
 
 .PHONY: help up down restart logs ps build-images build-bins test migrate demo demo-platform e2e health db-logs db-tables clean-mcp clean
+=======
+.PHONY: help up down restart logs ps build-images build-bins test migrate demo demo-platform health db-logs db-tables clean-mcp clean poehali
+>>>>>>> 996efff (ai-agent + a lot of fixes)
 
 help:
 	@echo Available targets:
@@ -149,3 +153,6 @@ db-tables:
 
 clean-mcp:
 	@powershell -NoProfile -Command "$$ids = docker ps -aq --filter 'name=mcp-u'; if ($$ids) { docker rm -f $$ids } else { Write-Host 'No mcp-u* containers found.' }"
+
+poehali:
+	go run ./cmd/llm-agent --platform-url http://localhost:8088 --model qwen3.5:4b

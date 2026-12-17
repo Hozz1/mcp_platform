@@ -46,11 +46,15 @@ type callToolParams struct {
 	Name string `json:"name"`
 }
 
+type mcpToolItem struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	InputSchema map[string]any `json:"inputSchema,omitempty"`
+}
+
 type toolsListResponse struct {
 	Result struct {
-		Tools []struct {
-			Name string `json:"name"`
-		} `json:"tools"`
+		Tools []mcpToolItem `json:"tools"`
 	} `json:"result"`
 }
 
@@ -74,14 +78,14 @@ func New(
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-return &Proxy{
-    auth:       auth,
-    servers:    servers,
-    cache:      cache,
-    limiter:    limiter,
-    callLogs:   callLogs,
-    httpClient: &http.Client{Timeout: timeout},
-}
+	return &Proxy{
+		auth:       auth,
+		servers:    servers,
+		cache:      cache,
+		limiter:    limiter,
+		callLogs:   callLogs,
+		httpClient: &http.Client{Timeout: timeout},
+	}
 }
 
 func (p *Proxy) recordLog(r *http.Request, entry domain.CallLog, start time.Time) {
@@ -187,6 +191,37 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.Method == "tools/list" {
+		allTools, routes, okAny := p.aggregateAllTools(r.Context(), list)
+		if !okAny {
+			logEntry.ErrorMessage = "no active mcp server endpoint configured"
+			p.recordLog(r, logEntry, start)
+
+			authlimit.WriteJSONRPCError(w, req.ID, -32601, "no active mcp server endpoint configured", nil)
+			return
+		}
+		if p.cache != nil {
+			p.cache.SetUserTools(apiKey.UserID, routes)
+			for _, rt := range routes {
+				p.cache.SetRoute(apiKey.UserID, rt.ServerName, rt.ToolName, rt.Endpoint)
+			}
+		}
+
+		logEntry.Status = "ok"
+		p.recordLog(r, logEntry, start)
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"result": map[string]any{
+				"tools": allTools,
+			},
+		})
+		return
+	}
+
 	targetSrv, okTarget := pickDefaultServer(list)
 	target := targetSrv.Endpoint
 
@@ -203,7 +238,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		toolName := strings.TrimSpace(tp.Name)
 		logEntry.ToolName = toolName
 
-		route, err := p.resolveToolRoute(r.Context(), apiKey.UserID, list, strings.TrimSpace(tp.Name))
+		route, err := p.resolveToolRoute(r.Context(), apiKey.UserID, list, toolName)
 		if err != nil {
 			logEntry.ErrorMessage = "unknown tool"
 			p.recordLog(r, logEntry, start)
@@ -255,6 +290,43 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(upstreamResp)
 }
 
+func (p *Proxy) aggregateAllTools(ctx context.Context, servers []domain.MCPServer) ([]mcpToolItem, []cache.ToolRoute, bool) {
+	var allTools []mcpToolItem
+	var routes []cache.ToolRoute
+	seen := map[string]bool{}
+	anyActive := false
+
+	for _, srv := range servers {
+		ep := strings.TrimSpace(srv.Endpoint)
+		if ep == "" {
+			continue
+		}
+		anyActive = true
+
+		items, err := p.fetchServerToolDefs(ctx, ep)
+		if err != nil {
+			continue
+		}
+
+		for _, item := range items {
+			name := strings.TrimSpace(item.Name)
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			item.Name = name
+			allTools = append(allTools, item)
+			routes = append(routes, cache.ToolRoute{
+				ServerName: srv.Name,
+				ToolName:   name,
+				Endpoint:   ep,
+			})
+		}
+	}
+
+	return allTools, routes, anyActive
+}
+
 func (p *Proxy) resolveToolRoute(
 	ctx context.Context,
 	userID int64,
@@ -268,36 +340,15 @@ func (p *Proxy) resolveToolRoute(
 					return rt, nil
 				}
 			}
-			return cache.ToolRoute{}, fmt.Errorf("tool %q not found in cached user tools", toolName)
 		}
 	}
 
-	var discovered []cache.ToolRoute
-	for _, srv := range servers {
-		ep := strings.TrimSpace(srv.Endpoint)
-		if ep == "" {
-			continue
-		}
-
-		tools, err := p.fetchServerTools(ctx, ep)
-		if err != nil {
-			continue
-		}
-
-		for _, tName := range tools {
-			rt := cache.ToolRoute{
-				ServerName: srv.Name,
-				ToolName:   tName,
-				Endpoint:   ep,
-			}
-			discovered = append(discovered, rt)
-			if p.cache != nil {
-				p.cache.SetRoute(userID, srv.Name, tName, ep)
-			}
-		}
-	}
-	if p.cache != nil {
+	_, discovered, _ := p.aggregateAllTools(ctx, servers)
+	if p.cache != nil && len(discovered) > 0 {
 		p.cache.SetUserTools(userID, discovered)
+		for _, rt := range discovered {
+			p.cache.SetRoute(userID, rt.ServerName, rt.ToolName, rt.Endpoint)
+		}
 	}
 
 	for _, rt := range discovered {
@@ -309,7 +360,7 @@ func (p *Proxy) resolveToolRoute(
 	return cache.ToolRoute{}, fmt.Errorf("tool %q not found", toolName)
 }
 
-func (p *Proxy) fetchServerTools(ctx context.Context, endpoint string) ([]string, error) {
+func (p *Proxy) fetchServerToolDefs(ctx context.Context, endpoint string) ([]mcpToolItem, error) {
 	payload, err := json.Marshal(rpcRequest{
 		JSONRPC: "2.0",
 		ID:      1,
@@ -332,18 +383,7 @@ func (p *Proxy) fetchServerTools(ctx context.Context, endpoint string) ([]string
 		return nil, err
 	}
 
-	names := make([]string, 0, len(parsed.Result.Tools))
-	for _, t := range parsed.Result.Tools {
-		if strings.TrimSpace(t.Name) != "" {
-			names = append(names, strings.TrimSpace(t.Name))
-		}
-	}
-	return names, nil
-}
-
-func discoveredOrTrimmed(name string) (string, bool) {
-	trimmed := strings.TrimSpace(name)
-	return trimmed, trimmed != ""
+	return parsed.Result.Tools, nil
 }
 
 func findServerID(servers []domain.MCPServer, name string) (int64, bool) {
